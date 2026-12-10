@@ -1125,9 +1125,9 @@ void test_qsa_ops(yskn_vk::rt::Context& ctx, yskn_vk::rt::PipelineSet& ps,
   rotg4.vs = arena.alloc(size_t(2) * max_ctx * 8);
   rotg4.ksink = arena.alloc(size_t(2) * 16 * 256 * 2);
   rotg4.vsink = arena.alloc(size_t(2) * 16 * 256 * 2);
-  rotg4.kring = arena.alloc(size_t(2) * 512 * 256 * 2);
-  rotg4.vring = arena.alloc(size_t(2) * 512 * 256 * 2);
-  rotg4.rtag = arena.alloc(512 * 4);
+  rotg4.kring = arena.alloc(Q4VkRotG4Layer::kRingBytes);
+  rotg4.vring = arena.alloc(Q4VkRotG4Layer::kRingBytes);
+  rotg4.rtag = arena.alloc(Q4VkRotG4Layer::kRtagBytes);
 
   Q4VkRotG4Layer rotg4_off{};
   rotg4_off.enabled = false;
@@ -1181,7 +1181,7 @@ void test_qsa_ops(yskn_vk::rt::Context& ctx, yskn_vk::rt::PipelineSet& ps,
     std::vector<float> got_q(T * 4096), got_iq(T * 512);
     std::vector<uint8_t> got_kp(size_t(2) * max_ctx * 128), got_vp(size_t(2) * max_ctx * 128);
     std::vector<uint64_t> got_ks(size_t(2) * max_ctx), got_vs(size_t(2) * max_ctx);
-    std::vector<int32_t> got_rtag(512);
+    std::vector<int32_t> got_rtag(Q4VkRotG4Layer::kRing);
     std::vector<uint8_t> got_fp8(128);
     std::vector<float> got_sc(1);
     xfer.download(d_q, got_q.data(), got_q.size() * 4);
@@ -1190,7 +1190,7 @@ void test_qsa_ops(yskn_vk::rt::Context& ctx, yskn_vk::rt::PipelineSet& ps,
     xfer.download(rotg4.vp, got_vp.data(), got_vp.size());
     xfer.download(rotg4.ks, got_ks.data(), got_ks.size() * 8);
     xfer.download(rotg4.vs, got_vs.data(), got_vs.size() * 8);
-    xfer.download(rotg4.rtag, got_rtag.data(), 512 * 4);
+    xfer.download(rotg4.rtag, got_rtag.data(), Q4VkRotG4Layer::kRtagBytes);
     xfer.download(d_idx_kp_fp8, got_fp8.data(), 128);
     xfer.download(d_idx_kp_sc, got_sc.data(), 4);
 
@@ -1331,7 +1331,7 @@ void test_qsa_ops(yskn_vk::rt::Context& ctx, yskn_vk::rt::PipelineSet& ps,
     require(err_bf16_attn < 1e-5, "qsa_attn BF16 relL2=" + std::to_string(err_bf16_attn));
   }
 
-  // ---- 5c. Long-context pos = 2101 (> 2048!): Sink16 + Evicted RotG4-4bit + Ring512 + Indexer Top-512 + Sparse GQA-8 ----
+  // ---- 5c. Long-context pos = 2101 (> 2048!): Sink16 + Evicted RotG4-4bit + exact BF16 ring + Indexer Top-512 + Sparse GQA-8 ----
   {
     zero_states();
     const int total_prefill = 2101;  // 525 complete groups (> 512!) + 1 tail token (pos=2100)
@@ -1427,13 +1427,13 @@ void test_qsa_ops(yskn_vk::rt::Context& ctx, yskn_vk::rt::PipelineSet& ps,
       }
     }
 
-    // Verify sparse RotG4-256 GQA-8 attention (exercises Sink16 + evicted 4-bit RotG4 + Ring512 + inv-FWHT256!)
+    // Verify sparse RotG4-256 GQA-8 attention (exercises Sink16 + evicted 4-bit RotG4 + exact BF16 ring + inv-FWHT256!)
     std::vector<float> got_q(decT * 4096), got_gate(decT * 4096), got_out(decT * 4096);
     std::vector<uint8_t> got_kp(size_t(2) * max_ctx * 128), got_vp(size_t(2) * max_ctx * 128);
     std::vector<uint64_t> got_ks(size_t(2) * max_ctx), got_vs(size_t(2) * max_ctx);
     std::vector<uint16_t> got_ksink(2 * 16 * 256), got_vsink(2 * 16 * 256);
-    std::vector<uint16_t> got_kring(2 * 512 * 256), got_vring(2 * 512 * 256);
-    std::vector<int32_t> got_rtag(512);
+    std::vector<uint16_t> got_kring(2 * Q4VkRotG4Layer::kRing * 256), got_vring(2 * Q4VkRotG4Layer::kRing * 256);
+    std::vector<int32_t> got_rtag(Q4VkRotG4Layer::kRing);
     xfer.download(d_q, got_q.data(), got_q.size() * 4);
     xfer.download(d_gate, got_gate.data(), got_gate.size() * 4);
     xfer.download(d_out, got_out.data(), got_out.size() * 4);
@@ -1445,15 +1445,15 @@ void test_qsa_ops(yskn_vk::rt::Context& ctx, yskn_vk::rt::PipelineSet& ps,
     xfer.download(rotg4.vsink, got_vsink.data(), got_vsink.size() * 2);
     xfer.download(rotg4.kring, got_kring.data(), got_kring.size() * 2);
     xfer.download(rotg4.vring, got_vring.data(), got_vring.size() * 2);
-    xfer.download(rotg4.rtag, got_rtag.data(), 512 * 4);
+    xfer.download(rotg4.rtag, got_rtag.data(), Q4VkRotG4Layer::kRtagBytes);
 
-    // Check that all 3 tiers (Sink16, Evicted RotG4, Ring512) are actually hit by sel_idx!
+    // Check that all 3 tiers (Sink16, Evicted RotG4, exact BF16 ring) are actually hit by sel_idx!
     int hit_sink = 0, hit_ring = 0, hit_rotg4 = 0;
     for (int j = 0; j < 2051; ++j) {
       const int kp = got_sel[j];
       if (kp < 0) continue;
       if (kp < 16) ++hit_sink;
-      else if (got_rtag[kp & 511] == kp + 1) ++hit_ring;
+      else if (got_rtag[kp & Q4VkRotG4Layer::kRingMask] == kp + 1) ++hit_ring;
       else ++hit_rotg4;
     }
     require(hit_sink > 0 && hit_ring > 0 && hit_rotg4 > 0,
@@ -1463,12 +1463,13 @@ void test_qsa_ops(yskn_vk::rt::Context& ctx, yskn_vk::rt::PipelineSet& ps,
     // CPU reference for sparse RotG4 attention at t=0..decT-1
     std::vector<float> ref_out(decT * 4096);
     auto fetch_cpu_kv = [&](int kvh, int kp, bool is_v, float out256[256]) {
+      const int rslot = kp & Q4VkRotG4Layer::kRingMask;
       if (kp < 16) {
         const auto& src = is_v ? got_vsink : got_ksink;
         for (int d = 0; d < 256; ++d) out256[d] = q4_vk_bf16_to_f32(src[(kvh * 16 + kp) * 256 + d]);
-      } else if (got_rtag[kp & 511] == kp + 1) {
+      } else if (got_rtag[rslot] == kp + 1) {
         const auto& src = is_v ? got_vring : got_kring;
-        for (int d = 0; d < 256; ++d) out256[d] = q4_vk_bf16_to_f32(src[(kvh * 512 + (kp & 511)) * 256 + d]);
+        for (int d = 0; d < 256; ++d) out256[d] = q4_vk_bf16_to_f32(src[(kvh * Q4VkRotG4Layer::kRing + rslot) * 256 + d]);
       } else {
         const size_t idx = size_t(kvh) * max_ctx + kp;
         host_rotg4_decode_bf16(is_v ? &got_vp[idx * 128] : &got_kp[idx * 128],
@@ -1559,16 +1560,16 @@ void test_qsa_ops(yskn_vk::rt::Context& ctx, yskn_vk::rt::PipelineSet& ps,
     }
 
 
-    // ---- 5d. Verify snap & restore at pos0 = 2103 (Ring512 fully populated!) ----
+    // ---- 5d. Verify snap & restore at pos0 = 2103 (exact BF16 ring fully populated!) ----
     const int v_pos0 = dec_pos0 + decT;  // 2103 (tlen currently 3!)
     const int n_commit = 3;
 
     // Save pre-verify ring and indexer states on host
-    std::vector<int32_t> pre_rtag(512);
-    std::vector<uint16_t> pre_kring(2 * 512 * 256), pre_vring(2 * 512 * 256);
+    std::vector<int32_t> pre_rtag(Q4VkRotG4Layer::kRing);
+    std::vector<uint16_t> pre_kring(2 * Q4VkRotG4Layer::kRing * 256), pre_vring(2 * Q4VkRotG4Layer::kRing * 256);
     std::vector<float> pre_tail_k(128);
     int32_t pre_tail_pos0 = 0, pre_tail_len = 0;
-    xfer.download(rotg4.rtag, pre_rtag.data(), 512 * 4);
+    xfer.download(rotg4.rtag, pre_rtag.data(), Q4VkRotG4Layer::kRtagBytes);
     xfer.download(rotg4.kring, pre_kring.data(), pre_kring.size() * 2);
     xfer.download(rotg4.vring, pre_vring.data(), pre_vring.size() * 2);
     xfer.download(d_idx_tail_k, pre_tail_k.data(), 128 * 4);
@@ -1591,11 +1592,11 @@ void test_qsa_ops(yskn_vk::rt::Context& ctx, yskn_vk::rt::PipelineSet& ps,
                              snap, v_pos0, n_commit);
     cb.submit_and_wait();
 
-    std::vector<int32_t> res_rtag(512);
-    std::vector<uint16_t> res_kring(2 * 512 * 256), res_vring(2 * 512 * 256);
+    std::vector<int32_t> res_rtag(Q4VkRotG4Layer::kRing);
+    std::vector<uint16_t> res_kring(2 * Q4VkRotG4Layer::kRing * 256), res_vring(2 * Q4VkRotG4Layer::kRing * 256);
     std::vector<float> res_tail_k(128);
     int32_t res_tail_pos0 = 0, res_tail_len = 0;
-    xfer.download(rotg4.rtag, res_rtag.data(), 512 * 4);
+    xfer.download(rotg4.rtag, res_rtag.data(), Q4VkRotG4Layer::kRtagBytes);
     xfer.download(rotg4.kring, res_kring.data(), res_kring.size() * 2);
     xfer.download(rotg4.vring, res_vring.data(), res_vring.size() * 2);
     xfer.download(d_idx_tail_k, res_tail_k.data(), 128 * 4);
@@ -1604,13 +1605,13 @@ void test_qsa_ops(yskn_vk::rt::Context& ctx, yskn_vk::rt::PipelineSet& ps,
 
     // Check slots 0..n_commit-1 have NEW rtags, and slots n_commit..7 match pre-verify BIT-EXACT!
     for (int t = 0; t < 8; ++t) {
-      const int rslot = (v_pos0 + t) & 511;
+      const int rslot = (v_pos0 + t) & Q4VkRotG4Layer::kRingMask;
       if (t < n_commit) {
         require(res_rtag[rslot] == v_pos0 + t + 1, "committed rtag mismatch at t=" + std::to_string(t));
       } else {
         require(res_rtag[rslot] == pre_rtag[rslot], "restored rtag mismatch at t=" + std::to_string(t));
         for (int kh = 0; kh < 2; ++kh) {
-          const size_t off = (size_t(kh) * 512 + rslot) * 256;
+          const size_t off = (size_t(kh) * Q4VkRotG4Layer::kRing + rslot) * 256;
           require(std::memcmp(&res_kring[off], &pre_kring[off], 256 * 2) == 0, "restored kring mismatch");
           require(std::memcmp(&res_vring[off], &pre_vring[off], 256 * 2) == 0, "restored vring mismatch");
         }

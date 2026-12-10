@@ -252,6 +252,14 @@ class TestModelsCatalogZeroDriftParity(unittest.TestCase):
             self.assertEqual(p_mod.default_weights_file, p_cat["default_weights_file"])
             self.assertEqual(p_mod.legacy_weights_file, p_cat["legacy_weights_file"])
 
+    def test_qwen4_rotg4_sidecar_budget_matches_native_ring(self):
+        header = REPO_ROOT / "src" / "qwen4" / "q4_qsa_ring.h"
+        ring_slots = re.search(r"^#define YSKN_Q4_QSA_RING_SLOTS (\d+)$", header.read_text(encoding="utf-8"), re.M)
+        self.assertIsNotNone(ring_slots)
+        # Pin the calibrated planner allowance to the v3 geometry.
+        self.assertEqual((int(ring_slots[1]), Q4.ROTG4_SIDECAR_MIB), (512, 11.8))
+        self.assertEqual(Q4.cache_vram_mib(32768), 61.546875 + 11.8 + 180.0)
+
     def test_exact_parity_with_loop_adapter(self):
         lp = MC.build_loop_adapter_projection()
         for key in (

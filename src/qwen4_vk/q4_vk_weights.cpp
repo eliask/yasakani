@@ -206,16 +206,13 @@ void alloc_qsa_kv_meta(yskn_vk::rt::Arena& sa, bool use_rotg4, int max_ctx, int 
     const size_t scl_bytes = static_cast<size_t>(kQsaKvHeads) * static_cast<size_t>(max_ctx) * sizeof(uint64_t);
     const size_t sink_bytes = static_cast<size_t>(kQsaKvHeads) * static_cast<size_t>(kRotG4Sinks) *
                               static_cast<size_t>(kQsaHeadDim) * sizeof(uint16_t);
-    const size_t ring_bytes = static_cast<size_t>(kQsaKvHeads) * static_cast<size_t>(kRotG4Ring) *
-                              static_cast<size_t>(kQsaHeadDim) * sizeof(uint16_t);
-    const size_t rtag_bytes = static_cast<size_t>(kRotG4Ring) * sizeof(int32_t);
     rotg4.ks = sa.alloc(aligned_alloc_bytes(scl_bytes));
     rotg4.vs = sa.alloc(aligned_alloc_bytes(scl_bytes));
     rotg4.ksink = sa.alloc(aligned_alloc_bytes(sink_bytes));
     rotg4.vsink = sa.alloc(aligned_alloc_bytes(sink_bytes));
-    rotg4.kring = sa.alloc(aligned_alloc_bytes(ring_bytes));
-    rotg4.vring = sa.alloc(aligned_alloc_bytes(ring_bytes));
-    rotg4.rtag = sa.alloc(aligned_alloc_bytes(rtag_bytes));
+    rotg4.kring = sa.alloc(aligned_alloc_bytes(Q4VkRotG4Layer::kRingBytes));
+    rotg4.vring = sa.alloc(aligned_alloc_bytes(Q4VkRotG4Layer::kRingBytes));
+    rotg4.rtag = sa.alloc(aligned_alloc_bytes(Q4VkRotG4Layer::kRtagBytes));
   }
   idx_kp_fp8 = sa.alloc(aligned_alloc_bytes(static_cast<size_t>(max_groups) * 128u));
   idx_kp_sc = sa.alloc(aligned_alloc_bytes(static_cast<size_t>(max_groups) * sizeof(float)));

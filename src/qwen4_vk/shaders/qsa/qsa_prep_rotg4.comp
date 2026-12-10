@@ -5,7 +5,7 @@
 //   - Q/K/iQ/iK per-head RMSNorm (pre-baked 1+w)
 //   - 3D Interleaved mRoPE (partial_dim=64, sections [11,11,10], portable trig.glsl)
 //   - Sign-flipped 256-point FWHT on Q, K, V
-//   - Sink16 + Ring512 (with rtag) + RotG4-256 (8x32 Gaussian R4_G4 vs Uniform R4_M4 codebook)
+//   - Sink16 + exact BF16 ring (with rtag) + RotG4-256 (8x32 Gaussian R4_G4 vs Uniform R4_M4 codebook)
 //   - 4-token mean-pooled OCP FP8 E4M3FN Indexer K cache + verify_m8 tail snapshots
 // Matches `k_qsa_prep_fused_pdl` (q4_qsa_rotg4.cu:168-337) bit-for-bit.
 // Grid: (25, T, 1), Local: 256. Static SMEM: 3,200 B.
@@ -13,6 +13,7 @@
 #extension GL_GOOGLE_include_directive : require
 
 #define Q4_USE_WFWHT256
+#include "q4_qsa_ring.h"
 #include "vk_common.glsl"
 
 layout(local_size_x = 256) in;
@@ -200,13 +201,13 @@ void main() {
     sh[d] = kr;
     barrier();
 
-    uint rslot = uint(pos) & 511u;
+    uint rslot = uint(pos) & kRingMask;
     if (d < 128u) {
       uint kbf2 = pack_bf16x2(sh[2u * d], sh[2u * d + 1u]);
       if (pos < 16) {
         ksink_u32[(kh * 16u + uint(pos)) * 128u + d] = kbf2;
       }
-      kring_u32[(kh * 512u + rslot) * 128u + d] = kbf2;
+      kring_u32[(kh * kRing + rslot) * 128u + d] = kbf2;
     }
     if (kh == 0u && d == 0u) {
       rtag[rslot] = pos + 1;
@@ -219,13 +220,13 @@ void main() {
     sh[d] = vr;
     barrier();
 
-    uint rslot = uint(pos) & 511u;
+    uint rslot = uint(pos) & kRingMask;
     if (d < 128u) {
       uint vbf2 = pack_bf16x2(sh[2u * d], sh[2u * d + 1u]);
       if (pos < 16) {
         vsink_u32[(vh * 16u + uint(pos)) * 128u + d] = vbf2;
       }
-      vring_u32[(vh * 512u + rslot) * 128u + d] = vbf2;
+      vring_u32[(vh * kRing + rslot) * 128u + d] = vbf2;
     }
     rotg4_encode_256(vr, vh * uint(pc.max_ctx) + uint(pos), true);
   } else if (blk < 24u) {

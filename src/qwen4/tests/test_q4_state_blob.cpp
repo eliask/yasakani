@@ -38,7 +38,7 @@ static Q4StateConfig cfg_loop(int T, bool rotg4 = true, bool draft = true) {
   return c;
 }
 
-// the payload written by hand from the buffers of engine_qwen4.cpp (constructor) and q4_dflash2.cu (init)
+// Independent v3 payload layout, including the original 512-slot QSA ring.
 static uint64_t by_hand(const Q4StateConfig& c, uint64_t P) {
   uint64_t n = uint64_t(c.n_gdn) * 32 * 128 * 128 * 4 + uint64_t(c.n_gdn) * 8192 * 3 * 4;   // GDN S + conv
   if (c.has_ple_conv) n += 8192 * 9 * 4;                                                     // PLE conv

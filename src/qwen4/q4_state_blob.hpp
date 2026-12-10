@@ -18,6 +18,8 @@
 //   v2 blobs are refused too (no loop settings).  With T = 1 the v3 payload is the v2 one, byte for byte.
 #pragma once
 
+#include "q4_qsa_ring.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -204,8 +206,9 @@ constexpr uint64_t kQ4GdnSBytes = 32ull * 128 * 128 * 4;      // per GDN layer
 constexpr uint64_t kQ4GdnConvBytes = 8192ull * 3 * 4;         // per GDN layer
 constexpr uint64_t kQ4PleConvBytes = 8192ull * 9 * 4;
 constexpr uint64_t kQ4SinkBytes = 2ull * 16 * 256 * 2;        // per QSA layer, K or V (2 KV heads x 16 sinks x 256 bf16)
-constexpr uint64_t kQ4RingBytes = 2ull * 512 * 256 * 2;       // per QSA layer, K or V (2 KV heads x 512 slots x 256 bf16)
-constexpr uint64_t kQ4RtagBytes = 512ull * 4;
+constexpr uint64_t kQ4RingBytes = 2ull * qsa_ring::kRing * 256 * 2;  // per QSA layer, K or V
+constexpr uint64_t kQ4RtagBytes = 4ull * qsa_ring::kRing;
+static_assert(kQ4RingBytes == 524288 && kQ4RtagBytes == 2048, "v3 QSA ring segment sizes are fixed");
 constexpr uint64_t kQ4TailBytes = 128ull * 4 + 4 + 4;         // idx_tail_k + pos0 + len
 constexpr uint64_t kQ4DraftRingBytes = 2ull * 2048 * 128 * 2; // per drafter layer, K or V
 

@@ -2,6 +2,8 @@
 // YASAKANI Qwen4-35B-A3B Standalone CUDA Kernel Declarations (Phase 2A v3 Ultra-Turbo)
 #pragma once
 
+#include "q4_qsa_ring.h"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -37,8 +39,10 @@ struct Q4RotG4Layer {
   int32_t* rtag = nullptr;
   int max_ctx = 0;
   static constexpr int kSinks = 16;
-  static constexpr int kRing = 512;
-  static constexpr int kRingMask = 511;
+  static constexpr int kRing = qsa_ring::kRing;
+  static constexpr int kRingMask = qsa_ring::kRingMask;
+  static constexpr size_t kRingBytes = 2ull * kRing * 256 * sizeof(uint16_t);
+  static constexpr size_t kRtagBytes = kRing * sizeof(int32_t);
 };
 
 // ---- Linear / Embed / MoE (`q4_linear_moe.cu`) ----

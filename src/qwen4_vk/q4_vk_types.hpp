@@ -27,6 +27,7 @@
 #include "../../include/yskn_qwen4_abi.h"
 #include "../qwen4/q4_format.hpp"
 #include "../qwen4/q4_loop.hpp"
+#include "../qwen4/q4_qsa_ring.h"
 #include "runtime/buffers.hpp"
 #include "runtime/pipelines.hpp"
 #include "runtime/transfer.hpp"
@@ -73,8 +74,6 @@ inline constexpr int kQsaMaxSel = 2051;        // 512 * 4 + 3 tail tokens
 inline constexpr int kQsaSplitsDecode = 32;
 inline constexpr int kQsaSplitsPrefill = 2;
 inline constexpr int kRotG4Sinks = 16;
-inline constexpr int kRotG4Ring = 512;
-inline constexpr int kRotG4RingMask = 511;
 
 // MoE (40 layers) + Shared Expert
 inline constexpr int kMoeE = 256;
@@ -338,13 +337,15 @@ struct Q4VkRotG4Layer {
   VkBufSlice vs{};               // [2, max_ctx] u64
   VkBufSlice ksink{};            // [2, 16, 256] u16 BF16
   VkBufSlice vsink{};            // [2, 16, 256] u16 BF16
-  VkBufSlice kring{};            // [2, 512, 256] u16 BF16
-  VkBufSlice vring{};            // [2, 512, 256] u16 BF16
-  VkBufSlice rtag{};             // [512] i32 (pos + 1, 0 = empty)
+  VkBufSlice kring{};            // [2, kRing, 256] u16 BF16
+  VkBufSlice vring{};            // [2, kRing, 256] u16 BF16
+  VkBufSlice rtag{};             // [kRing] i32 (pos + 1, 0 = empty)
 
   static constexpr int kSinks = kRotG4Sinks;
-  static constexpr int kRing = kRotG4Ring;
-  static constexpr int kRingMask = kRotG4RingMask;
+  static constexpr int kRing = yskn_q4::qsa_ring::kRing;
+  static constexpr int kRingMask = yskn_q4::qsa_ring::kRingMask;
+  static constexpr size_t kRingBytes = size_t(kQsaKvHeads) * kRing * kQsaHeadDim * sizeof(uint16_t);
+  static constexpr size_t kRtagBytes = kRing * sizeof(int32_t);
 };
 
 // Host-UMA Layer-1 PLE metadata (0 B Vulkan GPU VA for the 9.83/19.07 GiB table!).

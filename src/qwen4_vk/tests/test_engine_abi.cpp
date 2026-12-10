@@ -143,9 +143,9 @@ void q4_vk_load_model(
     if (use_rotg4) {
       rg.enabled = true;
       rg.max_ctx = max_ctx;
-      rg.rtag = out.state_arena->alloc(static_cast<size_t>(Q4VkRotG4Layer::kRing) * sizeof(int32_t));
-      rg.kring = out.state_arena->alloc(static_cast<size_t>(2) * Q4VkRotG4Layer::kRing * 256u * sizeof(uint16_t));
-      rg.vring = out.state_arena->alloc(static_cast<size_t>(2) * Q4VkRotG4Layer::kRing * 256u * sizeof(uint16_t));
+      rg.rtag = out.state_arena->alloc(Q4VkRotG4Layer::kRtagBytes);
+      rg.kring = out.state_arena->alloc(Q4VkRotG4Layer::kRingBytes);
+      rg.vring = out.state_arena->alloc(Q4VkRotG4Layer::kRingBytes);
     }
     tail_k = out.state_arena->alloc(128u * sizeof(float));
     tail_p0 = out.state_arena->alloc(256u);

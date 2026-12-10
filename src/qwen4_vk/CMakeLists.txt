@@ -92,7 +92,7 @@ function(q4_vk_compile_shader src out_var)
   add_custom_command(
     OUTPUT "${spv}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${spv_dir}"
-    COMMAND ${YSKN_GLSLC} --target-env=vulkan1.3 -I "${Q4_VK_ROOT}/shaders"
+    COMMAND ${YSKN_GLSLC} --target-env=vulkan1.3 -I "${Q4_VK_ROOT}/shaders" -I "${Q4_VK_REPO_ROOT}/src/qwen4"
             ${YSKN_VK_GLSLC_OPT} ${YSKN_WERROR_GLSLC} "${src}" -o "${spv}"
     COMMAND ${YSKN_PYTHON} "${Q4_VK_ROOT}/runtime/check_spirv.py"
             --max-smem 32768 --max-push 128 "${spv}"
@@ -100,6 +100,7 @@ function(q4_vk_compile_shader src out_var)
             "${Q4_VK_ROOT}/runtime/check_spirv.py"
             "${Q4_VK_ROOT}/shaders/vk_common.glsl"
             "${Q4_VK_ROOT}/shaders/trig.glsl"
+            "${Q4_VK_REPO_ROOT}/src/qwen4/q4_qsa_ring.h"
     COMMENT "glslc+check ${rel}"
     VERBATIM)
   set(${out_var} "${spv}" PARENT_SCOPE)

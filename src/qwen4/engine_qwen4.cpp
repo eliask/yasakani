@@ -17,6 +17,9 @@
 namespace yskn_q4 {
 namespace {
 
+static_assert(Q4RotG4Layer::kRingBytes == kQ4RingBytes && Q4RotG4Layer::kRtagBytes == kQ4RtagBytes,
+              "CUDA/HIP QSA ring allocations must match the v3 state blob");
+
 inline void ck(cudaError_t e, const char* what) {
   if (e != cudaSuccess) {
 #if defined(YSKN_HIP) || defined(__HIP_PLATFORM_AMD__)
@@ -771,9 +774,9 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
         lw.rotg4.vs = static_cast<uint64_t*>(alloc_gpu(size_t(2) * max_ctx_ * sizeof(uint64_t)));
         lw.rotg4.ksink = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kSinks * 256 * 2));
         lw.rotg4.vsink = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kSinks * 256 * 2));
-        lw.rotg4.kring = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kRing * 256 * 2));
-        lw.rotg4.vring = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kRing * 256 * 2));
-        lw.rotg4.rtag = static_cast<int32_t*>(alloc_gpu(size_t(Q4RotG4Layer::kRing) * sizeof(int32_t)));
+        lw.rotg4.kring = static_cast<uint16_t*>(alloc_gpu(Q4RotG4Layer::kRingBytes));
+        lw.rotg4.vring = static_cast<uint16_t*>(alloc_gpu(Q4RotG4Layer::kRingBytes));
+        lw.rotg4.rtag = static_cast<int32_t*>(alloc_gpu(Q4RotG4Layer::kRtagBytes));
       }
       lw.idx_kp_fp8 = static_cast<uint8_t*>(alloc_gpu(size_t(max_groups) * 128));
       lw.idx_kp_sc = static_cast<float*>(alloc_gpu(size_t(max_groups) * sizeof(float)));
@@ -874,9 +877,9 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
             sl.rotg4.vs = static_cast<uint64_t*>(alloc_gpu(size_t(2) * max_ctx_ * sizeof(uint64_t)));
             sl.rotg4.ksink = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kSinks * 256 * 2));
             sl.rotg4.vsink = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kSinks * 256 * 2));
-            sl.rotg4.kring = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kRing * 256 * 2));
-            sl.rotg4.vring = static_cast<uint16_t*>(alloc_gpu(size_t(2) * Q4RotG4Layer::kRing * 256 * 2));
-            sl.rotg4.rtag = static_cast<int32_t*>(alloc_gpu(size_t(Q4RotG4Layer::kRing) * sizeof(int32_t)));
+            sl.rotg4.kring = static_cast<uint16_t*>(alloc_gpu(Q4RotG4Layer::kRingBytes));
+            sl.rotg4.vring = static_cast<uint16_t*>(alloc_gpu(Q4RotG4Layer::kRingBytes));
+            sl.rotg4.rtag = static_cast<int32_t*>(alloc_gpu(Q4RotG4Layer::kRtagBytes));
           }
           sl.idx_kp_fp8 = static_cast<uint8_t*>(alloc_gpu(size_t(max_groups) * 128));
           sl.idx_kp_sc = static_cast<float*>(alloc_gpu(size_t(max_groups) * sizeof(float)));
@@ -1614,7 +1617,7 @@ void EngineQwen4::reset() {
   for (auto& lw : layers_) {
     if (lw.has_ple) ck(cudaMemsetAsync(lw.ple_conv_st, 0, 8192ull * 9 * 4, st_), "reset ple_conv");
     if (lw.is_qsa) {
-      if (lw.rotg4.enabled) ck(cudaMemsetAsync(lw.rotg4.rtag, 0, Q4RotG4Layer::kRing * 4, st_), "reset rtag");
+      if (lw.rotg4.enabled) ck(cudaMemsetAsync(lw.rotg4.rtag, 0, Q4RotG4Layer::kRtagBytes, st_), "reset rtag");
       ck(cudaMemsetAsync(lw.idx_tail_k, 0, 128 * 4, st_), "reset idx_tail_k");
       ck(cudaMemsetAsync(lw.idx_tail_pos0, 0, 4, st_), "reset idx_tail_pos0");
       ck(cudaMemsetAsync(lw.idx_tail_len, 0, 4, st_), "reset idx_tail_len");
@@ -1623,7 +1626,7 @@ void EngineQwen4::reset() {
   for (auto& pass_slots : loop_slots_) {
     for (auto& sl : pass_slots) {
       if (sl.is_qsa) {
-        if (sl.rotg4.enabled) ck(cudaMemsetAsync(sl.rotg4.rtag, 0, Q4RotG4Layer::kRing * 4, st_), "reset loop rtag");
+        if (sl.rotg4.enabled) ck(cudaMemsetAsync(sl.rotg4.rtag, 0, Q4RotG4Layer::kRtagBytes, st_), "reset loop rtag");
         ck(cudaMemsetAsync(sl.idx_tail_k, 0, 128 * 4, st_), "reset loop idx_tail_k");
         ck(cudaMemsetAsync(sl.idx_tail_pos0, 0, 4, st_), "reset loop idx_tail_pos0");
         ck(cudaMemsetAsync(sl.idx_tail_len, 0, 4, st_), "reset loop idx_tail_len");
@@ -3260,7 +3263,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
   while (off < N) {
     check_prefill_cancel();
 #if defined(YSKN_HIP_RDNA4)
-    // Dense prefix (pos < 2048) uses 1024-token chunks to preserve RotG4 512-slot BF16 ring fidelity;
+    // Dense prefix (pos < 2048) uses 1024-token chunks to preserve RotG4 BF16 ring fidelity;
     // sparse long-context chunks (pos >= 2048) use kTmax=2048 to halve MoE weight bandwidth
     int cap = (pos_ < 2048) ? std::min(1024, kTmax) : idx_chunk_cap;
 #else

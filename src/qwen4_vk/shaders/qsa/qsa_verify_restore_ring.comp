@@ -5,6 +5,9 @@
 // Matches `k_qsa_rotg4_restore8` (q4_qsa_rotg4.cu:1091-1102).
 // Grid: (8, 2, 1), Local: 128. Static SMEM: 0 B.
 #version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "q4_qsa_ring.h"
 
 layout(local_size_x = 128) in;
 
@@ -26,12 +29,12 @@ void main() {
   uint kh = gl_WorkGroupID.y;  // 0..1
   uint d2 = gl_LocalInvocationID.x;  // 0..127
 
-  uint rslot = uint(pc.pos0 + int(t)) & 511u;
+  uint rslot = uint(pc.pos0 + int(t)) & kRingMask;
   if (kh == 0u && d2 == 0u) {
     rtag[rslot] = snap_rtag8[t];
   }
   uint src_idx = (t * 2u + kh) * 128u + d2;
-  uint dst_idx = (kh * 512u + rslot) * 128u + d2;
+  uint dst_idx = (kh * kRing + rslot) * 128u + d2;
   kring_u32[dst_idx] = snap_rk8[src_idx];
   vring_u32[dst_idx] = snap_rv8[src_idx];
 }

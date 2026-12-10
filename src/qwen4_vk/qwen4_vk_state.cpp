@@ -15,6 +15,11 @@ namespace yskn_q4_vk {
 
 namespace {
 
+constexpr size_t kRingPlaneBytes = Q4VkRotG4Layer::kRingBytes;
+constexpr size_t kRtagBytes = Q4VkRotG4Layer::kRtagBytes;
+static_assert(kRingPlaneBytes == yskn_q4::kQ4RingBytes && kRtagBytes == yskn_q4::kQ4RtagBytes,
+              "Vulkan QSA ring allocations must match the v3 state blob");
+
 inline size_t align64(size_t v) noexcept {
   return q4_vk_align64(v);
 }
@@ -86,9 +91,6 @@ std::unique_ptr<Q4VkStateSnapshot> EngineQwen4Vk::save_state() {
   constexpr size_t kGdnSBytesPerLayer = 32ull * 128u * 128u * sizeof(float);
   constexpr size_t kGdnConvBytesPerLayer = 8192ull * 3u * sizeof(float);
   constexpr size_t kPleConvBytes = 8192ull * 9u * sizeof(float);
-  constexpr size_t kRtagBytes = static_cast<size_t>(Q4VkRotG4Layer::kRing) * sizeof(int32_t);
-  constexpr size_t kRingPlaneBytes =
-      static_cast<size_t>(2) * static_cast<size_t>(Q4VkRotG4Layer::kRing) * 256u * sizeof(uint16_t);
   constexpr size_t kIdxTailKBytes = 128u * sizeof(float);
 
   snap->off_gdn_S = off;
@@ -250,9 +252,6 @@ void EngineQwen4Vk::restore_state(const Q4VkStateSnapshot& snap) {
 
   constexpr size_t kGdnSBytesPerLayer = 32ull * 128u * 128u * sizeof(float);
   constexpr size_t kGdnConvBytesPerLayer = 8192ull * 3u * sizeof(float);
-  constexpr size_t kRtagBytes = static_cast<size_t>(Q4VkRotG4Layer::kRing) * sizeof(int32_t);
-  constexpr size_t kRingPlaneBytes =
-      static_cast<size_t>(2) * static_cast<size_t>(Q4VkRotG4Layer::kRing) * 256u * sizeof(uint16_t);
   constexpr size_t kIdxTailKBytes = 128u * sizeof(float);
 
   // 1. Restore GDN S & conv states.

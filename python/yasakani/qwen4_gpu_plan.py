@@ -18,7 +18,7 @@ with Layer 0).  Therefore an accurate startup plan must consider **both**:
      * ``5,440 B/tok`` RotG4 KV (10 QSA layers x 2 KV heads x 2 x 136 B)
      * ``  320 B/tok`` FP8 Indexer K cache (10 QSA layers x 128 B / 4-tok pool)
      * ``5,760 B/tok`` total variable cache + ``61.55 MiB`` fixed GDN/PLE state
-       + ``11.80 MiB`` RotG4 Sink16/Local512 BF16 sidecar.
+       + ``11.80 MiB`` for the RotG4 BF16 sinks and exact ring.
 
 2. **Host RAM (16 GB / 32 GB / 64 GB+)** ->
    - Layer-1 PLE N-gram storage tier selection:
@@ -146,7 +146,8 @@ GDN_S_FP32_BYTES = 30 * 32 * 128 * 128 * 4         # 62,914,560 B = 60.000 MiB
 GDN_CONV_BF16_BYTES = 30 * 8192 * 3 * 2            #  1,474,560 B =  1.406 MiB
 PLE_CONV_BF16_BYTES = 1 * 8192 * 9 * 2             #    147,456 B =  0.141 MiB
 FIXED_GDN_PLE_MIB = FIXED_STATE_BYTES / MIB        # 61.546875 MiB (~61.55 MiB)
-ROTG4_SIDECAR_MIB = _Q4_PROJ["ROTG4_SIDECAR_MIB"]  # Sink16 + Local512 exact BF16 ring across 10 QSA layers
+# Catalog allowance for the QSA ring in src/qwen4/q4_qsa_ring.h and the BF16 sinks.
+ROTG4_SIDECAR_MIB = _Q4_PROJ["ROTG4_SIDECAR_MIB"]
 
 # Looped-Qwen4-35B-A3B (Open-Channel Pure-Recurrence Adapter v1.0, Core L12..27 = 12 GDN + 4 QSA)
 LOOP_PASSES_MIN = 1
@@ -312,7 +313,7 @@ def cache_vram_mib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4, loop_passes: 
 
     Includes:
       * 30L GDN FP32 S + conv1d + Layer-1 PLE conv1d = ``61.55 MiB``
-      * RotG4 Sink16 + Local512 BF16 sidecar = ``11.80 MiB`` (when RotG4)
+      * RotG4 BF16 sinks and exact ring = ``11.80 MiB`` (when RotG4)
       * Variable KV + Indexer = ``max_ctx * kv_bytes_per_token(kv_mode, loop_passes=loop_passes)``
     """
     if isinstance(max_ctx, bool) or int(max_ctx) <= 0:
