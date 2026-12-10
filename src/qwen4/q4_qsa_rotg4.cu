@@ -1458,7 +1458,9 @@ __global__ void __launch_bounds__(256, 4) k_qsa_attn_gqa8_split_pdl(
   if constexpr (UsePDL) q4_pdl_wait();
 
   const int pos = q4_ldca_u32(reinterpret_cast<const uint32_t*>(d_pos0)) + t;
-  const int n_kv = sel_idx ? 2051 : (pos + 1);
+  // A captured sparse-capable block can still contain dense rows.
+  const int32_t* sel_t = (sel_idx && q4_qsa_is_sparse(pos)) ? sel_idx + size_t(t) * 2051 : nullptr;
+  const int n_kv = sel_t ? 2051 : (pos + 1);
   const int chunk = (n_kv + n_splits - 1) / n_splits;
   const int j0 = sp * chunk;
   const int j1 = min(n_kv, j0 + chunk);
@@ -1469,7 +1471,6 @@ __global__ void __launch_bounds__(256, 4) k_qsa_attn_gqa8_split_pdl(
   const float qr[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
 
   const size_t kv_base = size_t(kvh) * max_ctx;
-  const int32_t* sel_t = sel_idx ? (sel_idx + size_t(t) * 2051) : nullptr;
 #if defined(YSKN_HIP_RDNA4)
   const float r_lut_g4 = R4_G4[lane & 15];
   const float r_lut_m4 = R4_M4[lane & 15];

@@ -247,6 +247,15 @@ void launch_q4_qsa_rotg4_snap_all(const Q4QsaVerifyMeta* d_metas, const int32_t*
 void launch_q4_qsa_restore_all(const Q4QsaVerifyMeta* d_metas, const int32_t* d_pos0,
                                const int32_t* d_n_commit, int n_qsa, cudaStream_t s, int ver_max = 8);
 
+// A zero-based position sees pos + 1 tokens, including the current token.
+__host__ __device__ inline constexpr bool q4_qsa_is_sparse(int pos) {
+  return pos >= 2051;
+}
+
+static_assert(!q4_qsa_is_sparse(2050));
+static_assert(q4_qsa_is_sparse(2051));
+static_assert(q4_qsa_is_sparse(2052));
+
 void launch_q4_qsa_index_select(
     const float* iq, const uint8_t* idx_kp_fp8, const float* idx_kp_sc,
     const int32_t* d_pos0, int T, int max_groups_cap, int32_t* d_sel_idx,
