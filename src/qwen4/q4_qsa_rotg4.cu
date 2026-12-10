@@ -1443,7 +1443,8 @@ __global__ void __launch_bounds__(256, 4) k_qsa_attn_gqa8_split_pdl(
     const uint16_t* k_bf16, const uint16_t* v_bf16,
     Q4RotG4Layer rotg4, const int32_t* sel_idx,
     const int32_t* d_pos0, int max_ctx, int n_splits,
-    float* __restrict__ part_m, float* __restrict__ part_l, float* __restrict__ part_o) {
+    float* __restrict__ part_m, float* __restrict__ part_l, float* __restrict__ part_o,
+    Q4QsaRingSnapshot ring_snapshot) {
   __shared__ __align__(16) uint4 s_k[8][32];  // 8 KV tokens x 256 bf16 (32 uint4s = 4 KiB)
   __shared__ __align__(16) uint4 s_v[8][32];  // 8 KV tokens x 256 bf16 (32 uint4s = 4 KiB)
   __shared__ int32_t s_valid[8];
@@ -1457,7 +1458,9 @@ __global__ void __launch_bounds__(256, 4) k_qsa_attn_gqa8_split_pdl(
 
   if constexpr (UsePDL) q4_pdl_wait();
 
-  const int pos = q4_ldca_u32(reinterpret_cast<const uint32_t*>(d_pos0)) + t;
+  const int pos0 = q4_ldca_i32(d_pos0);
+  const int pos = pos0 + t;
+  const int T = gridDim.z;
   const int n_kv = sel_idx ? 2051 : (pos + 1);
   const int chunk = (n_kv + n_splits - 1) / n_splits;
   const int j0 = sp * chunk;
@@ -1494,6 +1497,11 @@ __global__ void __launch_bounds__(256, 4) k_qsa_attn_gqa8_split_pdl(
         if (kp < Q4RotG4Layer::kSinks) {
           kv_u4 = q4_ldca_u4(reinterpret_cast<const uint4*>(rotg4.ksink + (size_t(kvh) * Q4RotG4Layer::kSinks + kp) * 256) + lane);
           vv_u4 = q4_ldca_u4(reinterpret_cast<const uint4*>(rotg4.vsink + (size_t(kvh) * Q4RotG4Layer::kSinks + kp) * 256) + lane);
+        } else if (const int row = ring_snapshot.tags ? Q4QsaRingSnapshot::row_for_key(kp, pos0, t, T) : -1;
+                   row >= 0 && q4_ldca_i32(ring_snapshot.tags + row) == kp + 1) {
+          const int offset = (row * 2 + kvh) * 256;
+          kv_u4 = q4_ldca_u4(reinterpret_cast<const uint4*>(ring_snapshot.keys + offset) + lane);
+          vv_u4 = q4_ldca_u4(reinterpret_cast<const uint4*>(ring_snapshot.values + offset) + lane);
         } else if (int(q4_ldca_u32(reinterpret_cast<const uint32_t*>(rotg4.rtag + rslot))) == kp + 1) {
           kv_u4 = q4_ldca_u4(reinterpret_cast<const uint4*>(rotg4.kring + (size_t(kvh) * Q4RotG4Layer::kRing + rslot) * 256) + lane);
           vv_u4 = q4_ldca_u4(reinterpret_cast<const uint4*>(rotg4.vring + (size_t(kvh) * Q4RotG4Layer::kRing + rslot) * 256) + lane);
@@ -3129,14 +3137,14 @@ namespace {
 __global__ void k_qsa_rotg4_snap_all10(const Q4QsaVerifyMeta* __restrict__ metas, const int32_t* d_pos0) {
   const Q4QsaVerifyMeta& m = metas[blockIdx.z];
   if (!m.rotg4.enabled) return;
-  const int t = blockIdx.x;   // 0..7
+  const int t = blockIdx.x;   // snapshot row
   const int kh = blockIdx.y;  // 0..1
   const int d = threadIdx.x;  // 0..255
   const int pos0 = q4_ldca_i32(d_pos0);
   const int rslot = (pos0 + t) & Q4RotG4Layer::kRingMask;
-  if (kh == 0 && d == 0) m.snap_rtag8[t] = m.rotg4.rtag[rslot];
-  m.snap_rk8[(t * 2 + kh) * 256 + d] = m.rotg4.kring[(size_t(kh) * Q4RotG4Layer::kRing + rslot) * 256 + d];
-  m.snap_rv8[(t * 2 + kh) * 256 + d] = m.rotg4.vring[(size_t(kh) * Q4RotG4Layer::kRing + rslot) * 256 + d];
+  if (kh == 0 && d == 0) m.ring_snapshot.tags[t] = m.rotg4.rtag[rslot];
+  m.ring_snapshot.keys[(t * 2 + kh) * 256 + d] = m.rotg4.kring[(size_t(kh) * Q4RotG4Layer::kRing + rslot) * 256 + d];
+  m.ring_snapshot.values[(t * 2 + kh) * 256 + d] = m.rotg4.vring[(size_t(kh) * Q4RotG4Layer::kRing + rslot) * 256 + d];
 }
 
 template <int VER_MAX>
@@ -3151,9 +3159,9 @@ __global__ void k_qsa_restore_all10(const Q4QsaVerifyMeta* __restrict__ metas,
     if (!m.rotg4.enabled || blk < n_commit) return;
     const int pos0 = q4_ldca_i32(d_pos0);
     const int rslot = (pos0 + blk) & Q4RotG4Layer::kRingMask;
-    if (kh == 0 && d == 0) m.rotg4.rtag[rslot] = m.snap_rtag8[blk];
-    m.rotg4.kring[(size_t(kh) * Q4RotG4Layer::kRing + rslot) * 256 + d] = m.snap_rk8[(blk * 2 + kh) * 256 + d];
-    m.rotg4.vring[(size_t(kh) * Q4RotG4Layer::kRing + rslot) * 256 + d] = m.snap_rv8[(blk * 2 + kh) * 256 + d];
+    if (kh == 0 && d == 0) m.rotg4.rtag[rslot] = m.ring_snapshot.tags[blk];
+    m.rotg4.kring[(size_t(kh) * Q4RotG4Layer::kRing + rslot) * 256 + d] = m.ring_snapshot.keys[(blk * 2 + kh) * 256 + d];
+    m.rotg4.vring[(size_t(kh) * Q4RotG4Layer::kRing + rslot) * 256 + d] = m.ring_snapshot.values[(blk * 2 + kh) * 256 + d];
   } else if (kh == 0) {
     const int slot = n_commit - 1;
     if (slot < 0) return;
@@ -3237,7 +3245,7 @@ void launch_q4_qsa_attn(
     float* part_m, float* part_l, float* part_o,
     float* out4096, __half* out4096_h, cudaStream_t s,
     uint16_t* k_dec_scratch, uint16_t* v_dec_scratch, int host_ctx_len,
-    uint32_t* used_mask_scratch, bool force_split) {
+    uint32_t* used_mask_scratch, bool force_split, Q4QsaRingSnapshot ring_snapshot) {
   if (!force_split && T >= 16 && q4_runtime_has_sm80(k_qsa_attn_prefill_tc<false>)) {
     if (rotg4.enabled && k_dec_scratch && v_dec_scratch && host_ctx_len > 0) {
 #if defined(YSKN_HIP_RDNA4)
@@ -3311,12 +3319,12 @@ void launch_q4_qsa_attn(
   const int n_splits = (T <= 8 || force_split) ? QSA_SPLITS_DECODE : QSA_SPLITS_PREFILL;
   if (T <= 8 && q4_pdl_enabled(4)) {
     q4_launch_pdl<4>(dim3(2, n_splits, T), dim3(256), 0, s, k_qsa_attn_gqa8_split_pdl<true>,
-                     q, k_bf16, v_bf16, rotg4, d_sel_idx, d_pos0, max_ctx, n_splits, part_m, part_l, part_o);
+                     q, k_bf16, v_bf16, rotg4, d_sel_idx, d_pos0, max_ctx, n_splits, part_m, part_l, part_o, ring_snapshot);
     q4_launch_pdl<4>(dim3(16, T), dim3(256), 0, s, k_qsa_attn_combine_pdl<true>,
                      part_m, part_l, part_o, gate, rotg4.enabled, n_splits, out4096, out4096_h);
   } else {
     k_qsa_attn_gqa8_split_pdl<false><<<dim3(2, n_splits, T), 256, 0, s>>>(
-        q, k_bf16, v_bf16, rotg4, d_sel_idx, d_pos0, max_ctx, n_splits, part_m, part_l, part_o);
+        q, k_bf16, v_bf16, rotg4, d_sel_idx, d_pos0, max_ctx, n_splits, part_m, part_l, part_o, ring_snapshot);
     k_qsa_attn_combine_pdl<false><<<dim3(16, T), 256, 0, s>>>(
         part_m, part_l, part_o, gate, rotg4.enabled, n_splits, out4096, out4096_h);
   }

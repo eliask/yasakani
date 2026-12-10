@@ -1752,6 +1752,7 @@ class EngineQwen4 {
                       const int32_t* d_vis_pos_idx = nullptr, int n_vis_toks = 0,
                       bool lm_argmax_only = false,
                       bool allow_sh_overlap = true);
+  Q4QsaRingSnapshot qsa_ring_snapshot(size_t qsa_idx) const;
   void ensure_verify_buffers();
   void ensure_spec_sampling_host_buf();
   void apply_suppress_host(float* logits) const noexcept;
@@ -1937,11 +1938,11 @@ class EngineQwen4 {
   float* d_ver_gdn_v8_ = nullptr;         // [30, 8, 4096] (3.75 MiB)
   float* d_ver_gdn_b8_ = nullptr;         // [30, 8, 32]   (30 KB)
   float* d_ver_gdn_g8_ = nullptr;         // [30, 8, 32]   (30 KB)
-  int32_t* d_ver_rtag_snap_ = nullptr;    // [10, 8]
-  uint16_t* d_ver_rk8_snap_ = nullptr;    // [10, 8, 2, 256] (80 KB)
-  uint16_t* d_ver_rv8_snap_ = nullptr;    // [10, 8, 2, 256] (80 KB)
-  float* d_ver_idx_k_snap_ = nullptr;     // [10, 8, 128]    (40 KB)
-  int32_t* d_ver_idx_m_snap_ = nullptr;   // [10, 8, 2]      (640 B)
+  int32_t* d_ver_rtag_snap_ = nullptr;    // [n_qsa_total_, kVerMaxT]
+  uint16_t* d_ver_rk8_snap_ = nullptr;    // [n_qsa_total_, kVerMaxT, 2, 256]
+  uint16_t* d_ver_rv8_snap_ = nullptr;    // [n_qsa_total_, kVerMaxT, 2, 256]
+  float* d_ver_idx_k_snap_ = nullptr;     // [n_qsa_total_, kVerMaxT, 128]
+  int32_t* d_ver_idx_m_snap_ = nullptr;   // [n_qsa_total_, kVerMaxT, 2]
 
   // Process-wide output token suppression state (applied strictly on host emission/sampling paths)
   std::vector<int32_t> suppress_ids_;
