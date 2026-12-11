@@ -146,7 +146,7 @@ struct Result {
 static Result prefill(const std::vector<float>& input, const std::vector<int>& ends, bool inline_kv = false) {
   constexpr int ctx = 2080;
   constexpr int groups = ctx / 4;
-  constexpr int max_rows = 600;
+  constexpr int max_rows = 2048;
   DeviceBuffer<float> qkv(input.size()), norm(256), q(max_rows * 4096), gate(max_rows * 4096),
       iq(max_rows * 512), scores(max_rows * groups), tail(128), output(max_rows * 4096);
   DeviceBuffer<int32_t> pos(1), tail_pos(1), tail_len(1), selected(max_rows * kQsaSelectedKeys);
@@ -243,5 +243,7 @@ int main() {
   compare(prefill(input, {500, 1000, 1500, 2000, 2047, 2080}));
   compare(prefill(input, {500, 1000, 1500, 2000, 2051, 2080}));
   compare(prefill(input, {600, 1200, 1800, 2080}, true));
+  compare(prefill(input, {2048, 2080}));
+  compare(prefill(input, {32, 2080}));
   std::puts("Qwen4 QSA selected indices, fetched KV bytes and attention outputs match across chunk schedules");
 }
