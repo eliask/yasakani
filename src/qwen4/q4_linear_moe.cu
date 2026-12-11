@@ -1057,7 +1057,7 @@ __global__ void __launch_bounds__(128, 6) k_linear_nvfp4_k4096_p2_pdl(
   }
 }
 
-// ---- Fused 257/258-CTA BF16 Router [256, 2048] + Shared Gate [2048] + Optional LNORD rot_in_a8 (0.000 ms FREE!) ----
+// One CTA per expert and token, plus optional shared gate and LNORD input rotation CTAs.
 template <bool UsePDL>
 __global__ void __launch_bounds__(128, 6) k_moe_router_shgate_pdl(
     const uint16_t* __restrict__ W_router, const float* x, const float* __restrict__ sh_gate_w,
@@ -1070,8 +1070,8 @@ __global__ void __launch_bounds__(128, 6) k_moe_router_shgate_pdl(
   const int t = blockIdx.y;
   const float4* xp = reinterpret_cast<const float4*>(x + size_t(t) * 2048);
 
-  if (blockIdx.x == 257) {
-    // CTA 257 computes LNORD H512 rot_in_a8(x) in parallel with Router GEMV (0.000 ms overhead!)
+  if (blockIdx.x >= 256 && (blockIdx.x == 257 || !sh_gate_w || !sh_g_out)) {
+    // Rotation follows the optional shared gate CTA.
     const uint32_t sg_mask = lb_load_sign16_mask(sg_in_opt + warp * 512, lane);
     if constexpr (UsePDL) lb_pdl_wait();
     const float* x_blk = x + size_t(t) * 2048 + warp * 512;
@@ -1240,19 +1240,9 @@ __device__ __forceinline__ void q4_warp_top8_e256(
 #endif
 }
 
-// ---- 1-WARP (32 threads) ZERO-SMEM ZERO-SYNC ZERO-SPILL Softmax + Top-8 Route for E=256 (< 1.0 us!) ----
-template <bool UsePDL>
-__global__ void __launch_bounds__(32, 1) k_moe_route_256_warp_pdl(
-    const float* logits, uint32_t* __restrict__ eid, float* __restrict__ ew8) {
-  const int t = blockIdx.x;
-  const int lane = threadIdx.x;  // 0..31 -> 8 experts/lane = 256 experts!
-  if constexpr (UsePDL) lb_pdl_wait();
-
-  const float4* lp = reinterpret_cast<const float4*>(logits + size_t(t) * 256);
-  const float4 v0 = lb_ldca_f4(lp + lane * 2 + 0);
-  const float4 v1 = lb_ldca_f4(lp + lane * 2 + 1);
-  float p[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
-
+template <bool FirePdlAt4>
+__device__ __forceinline__ void q4_warp_route_256(
+    float (&p)[8], int lane, uint32_t& my_i, float& weight) {
   float mx = fmaxf(fmaxf(fmaxf(p[0], p[1]), fmaxf(p[2], p[3])),
                    fmaxf(fmaxf(p[4], p[5]), fmaxf(p[6], p[7])));
   mx = lb_warp_max(mx);
@@ -1268,11 +1258,27 @@ __global__ void __launch_bounds__(32, 1) k_moe_route_256_warp_pdl(
   for (int i = 0; i < 8; ++i) p[i] *= inv_sm;
 
   float wsum, my_v;
+  q4_warp_top8_e256<FirePdlAt4>(p, lane, my_v, my_i, wsum);
+  if (lane < 8) weight = my_v / fmaxf(wsum, 1e-20f);
+}
+
+template <bool UsePDL>
+__global__ void __launch_bounds__(32, 1) k_moe_route_256_warp_pdl(
+    const float* logits, uint32_t* __restrict__ eid, float* __restrict__ ew8) {
+  const int t = blockIdx.x;
+  const int lane = threadIdx.x;
+  if constexpr (UsePDL) lb_pdl_wait();
+
+  const float4* lp = reinterpret_cast<const float4*>(logits + size_t(t) * 256);
+  const float4 v0 = lb_ldca_f4(lp + lane * 2 + 0);
+  const float4 v1 = lb_ldca_f4(lp + lane * 2 + 1);
+  float p[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
   uint32_t my_i;
-  q4_warp_top8_e256<UsePDL>(p, lane, my_v, my_i, wsum);
+  float weight;
+  q4_warp_route_256<UsePDL>(p, lane, my_i, weight);
   if (lane < 8) {
     eid[size_t(t) * 8 + lane] = my_i;
-    ew8[size_t(t) * 8 + lane] = my_v / fmaxf(wsum, 1e-20f);
+    ew8[size_t(t) * 8 + lane] = weight;
   }
 }
 
@@ -1840,26 +1846,12 @@ __global__ void __launch_bounds__(256, 2) k_moe_route_and_group_m8_pdl(
       }
     }
 
-    float mx = fmaxf(fmaxf(fmaxf(p[0], p[1]), fmaxf(p[2], p[3])),
-                     fmaxf(fmaxf(p[4], p[5]), fmaxf(p[6], p[7])));
-    mx = lb_warp_max(mx);
-
-    float sm = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      p[i] = expf(p[i] - mx);
-      sm += p[i];
-    }
-    const float inv_sm = 1.0f / lb_warp_sum(sm);
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) p[i] *= inv_sm;
-
-    float wsum, my_v;
     uint32_t my_i;
-    q4_warp_top8_e256<UsePDL && !DoGroup>(p, lane, my_v, my_i, wsum);
+    float weight;
+    q4_warp_route_256<UsePDL && !DoGroup>(p, lane, my_i, weight);
     if (lane < 8) {
       eid[size_t(tok) * 8 + lane] = my_i;
-      ew8[size_t(tok) * 8 + lane] = my_v / fmaxf(wsum, 1e-20f);
+      ew8[size_t(tok) * 8 + lane] = weight;
 #if defined(YSKN_HIP_RDNA4)
       if constexpr (DoGroup) atomicOr(&s_mask[my_i][tok >> 3], 1ull << ((tok & 7) * 8 + lane));
 #else
@@ -8878,13 +8870,21 @@ void launch_q4_gdn_qkvz_ab(const Q4Weight& qkvz, const Q4Weight& ab_bf16,
 
 void launch_q4_moe_router_route(const Q4Weight& router_bf16, const float* x, const float* sh_gate_w_opt,
                                 float* rlog_buf, uint32_t* d_eid, float* d_ew8, float* d_sh_g_opt,
-                                int T, int E, int K_top, int H, cudaStream_t s,
+                                int T, int E, int K_top, int H, cudaStream_t s, bool exact_short_rows,
                                 const int8_t* sg_in_opt, int8_t* d_qx_out, float* d_al_out,
                                 int32_t* d_gcount_opt, int32_t* d_gexp_opt,
                                 int32_t* d_goff_opt, int32_t* d_gpairs_opt,
                                 uint32_t* d_arrived_opt) {
+  const bool row_shape = router_bf16.dtype == 1 && E == 256 && K_top == 8 && H == 2048;
+  const bool do_grp = d_gcount_opt && d_gexp_opt && d_goff_opt && d_gpairs_opt;
+#if defined(YSKN_HIP)
+  (void)exact_short_rows;
+  constexpr bool exact_batch = false;
+#else
+  const bool exact_batch = exact_short_rows && T >= 2 && T <= 8;
+#endif
 #if defined(YSKN_HIP_RDNA4)
-  if (router_bf16.dtype == 1 && E == 256 && K_top == 8 && H == 2048 && T == 1 && d_arrived_opt != nullptr) {
+  if (row_shape && T == 1 && d_arrived_opt != nullptr) {
     const bool has_sh = (sh_gate_w_opt != nullptr && d_sh_g_opt != nullptr);
     const bool do_rot = (sg_in_opt != nullptr && d_qx_out != nullptr && d_al_out != nullptr);
     const int gx = (has_sh || do_rot) ? 65 : 64;
@@ -8897,19 +8897,14 @@ void launch_q4_moe_router_route(const Q4Weight& router_bf16, const float* x, con
   (void)d_arrived_opt;
 #endif
 #if defined(YSKN_HIP_RDNA4)
-  const bool use_tc_m8_router =
-      (router_bf16.dtype == 1 && E == 256 && K_top == 8 && H == 2048 &&
-       ((T >= 2 && T <= 8) || (T <= 16 && d_gcount_opt != nullptr && d_gexp_opt != nullptr &&
-                               d_goff_opt != nullptr && d_gpairs_opt != nullptr)));
-  if (use_tc_m8_router) {
+  const bool use_tc_m8_router = (T >= 2 && T <= 8) || (T <= 16 && do_grp);
 #else
-  if (router_bf16.dtype == 1 && E == 256 && K_top == 8 && H == 2048 && T >= 2 && T <= 8) {
+  const bool use_tc_m8_router = T >= 2 && T <= 8 && !exact_batch;
 #endif
-    const bool has_sh = (sh_gate_w_opt != nullptr && d_sh_g_opt != nullptr);
-    const bool do_rot = (sg_in_opt != nullptr && d_qx_out != nullptr && d_al_out != nullptr);
-    const bool do_grp = (d_gcount_opt != nullptr && d_gexp_opt != nullptr &&
-                         d_goff_opt != nullptr && d_gpairs_opt != nullptr);
-    constexpr int SK = 4;  // Bit-exact v0.6.4 FP32 reduction order (0 ULP drift, 64/64 parity & exact tau across P1-P4!)
+  const bool has_sh = sh_gate_w_opt && d_sh_g_opt;
+  const bool do_rot = sg_in_opt && d_qx_out && d_al_out;
+  if (row_shape && use_tc_m8_router) {
+    constexpr int SK = 4;
     const int n_sh = has_sh ? T : 0;
     const int n_ctas = 16 * SK + n_sh + (do_rot ? T : 0);
     if (lb_pdl_enabled(8)) {
@@ -8952,20 +8947,29 @@ void launch_q4_moe_router_route(const Q4Weight& router_bf16, const float* x, con
     }
     return;
   }
-  if (router_bf16.dtype == 1 && E == 256 && K_top == 8 && H == 2048 && T < 16) {
-    const bool do_rot = (sg_in_opt != nullptr && d_qx_out != nullptr && d_al_out != nullptr &&
-                         sh_gate_w_opt != nullptr && d_sh_g_opt != nullptr);
-    const int gx = do_rot ? 258 : (256 + ((sh_gate_w_opt && d_sh_g_opt) ? 1 : 0));
-    if (T == 1 && lb_pdl_enabled(8)) {
-      lb_launch_pdl<8>(dim3(gx, 1), dim3(128), 0, s, k_moe_router_shgate_pdl<true>,
+  if (row_shape && T < 16) {
+    const dim3 grid(256 + has_sh + do_rot, T);
+    const bool group_exact_batch = exact_batch && do_grp;
+    if ((T == 1 || exact_batch) && lb_pdl_enabled(8)) {
+      lb_launch_pdl<8>(grid, dim3(128), 0, s, k_moe_router_shgate_pdl<true>,
                        static_cast<const uint16_t*>(router_bf16.data), x, sh_gate_w_opt, rlog_buf, d_sh_g_opt,
                        sg_in_opt, d_qx_out, d_al_out);
-      lb_launch_pdl<8>(dim3(1), dim3(32), 0, s, k_moe_route_256_warp_pdl<true>, rlog_buf, d_eid, d_ew8);
+      if (group_exact_batch) {
+        lb_launch_pdl<8>(dim3(1), dim3(256), 0, s, k_moe_route_and_group_m8_pdl<1, true, true>,
+                         rlog_buf, d_eid, d_ew8, T, d_gcount_opt, d_gexp_opt, d_goff_opt, d_gpairs_opt);
+      } else {
+        lb_launch_pdl<8>(dim3(T), dim3(32), 0, s, k_moe_route_256_warp_pdl<true>, rlog_buf, d_eid, d_ew8);
+      }
     } else {
-      k_moe_router_shgate_pdl<false><<<dim3(gx, T), 128, 0, s>>>(
+      k_moe_router_shgate_pdl<false><<<grid, 128, 0, s>>>(
           static_cast<const uint16_t*>(router_bf16.data), x, sh_gate_w_opt, rlog_buf, d_sh_g_opt,
           sg_in_opt, d_qx_out, d_al_out);
-      k_moe_route_256_warp_pdl<false><<<T, 32, 0, s>>>(rlog_buf, d_eid, d_ew8);
+      if (group_exact_batch) {
+        k_moe_route_and_group_m8_pdl<1, true, false><<<1, 256, 0, s>>>(
+            rlog_buf, d_eid, d_ew8, T, d_gcount_opt, d_gexp_opt, d_goff_opt, d_gpairs_opt);
+      } else {
+        k_moe_route_256_warp_pdl<false><<<T, 32, 0, s>>>(rlog_buf, d_eid, d_ew8);
+      }
     }
     return;
   }

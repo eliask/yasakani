@@ -2527,7 +2527,7 @@ void EngineQwen4::run_decoder_layer(
   const bool pre_rot = (sg_in_opt != nullptr);
   const bool pre_grp = (lw.moe_is_lnord && T >= 2 && T <= ver_cap && lw.moe_router.dtype == DT_BF16);
   launch_q4_moe_router_route(lw.moe_router, d_x_, lw.sh_gate, d_rlog_, d_eid_, d_ew_, d_sh_g_,
-                             T, 256, 8, H_, st_, sg_in_opt,
+                             T, 256, 8, H_, st_, lw.moe_is_lnord, sg_in_opt,
                              pre_rot ? moe_lnord_ws_.d_qx_in : nullptr,
                              pre_rot ? moe_lnord_ws_.d_alpha_in : nullptr,
                              pre_grp ? moe_lnord_ws_.d_gcount : nullptr,
@@ -4618,7 +4618,7 @@ void EngineQwen4::profile_decode(int iters) {
     const int8_t* sg_in_opt = (lw.moe_is_lnord && lw.moe_router.dtype == DT_BF16) ? lw.moe_lnord.sg_in_w13 : nullptr;
     const bool pre_rot = (sg_in_opt != nullptr);
     launch_q4_moe_router_route(lw.moe_router, d_x_, lw.sh_gate, d_rlog_, d_eid_, d_ew_, d_sh_g_,
-                               1, 256, 8, H_, st_, sg_in_opt,
+                               1, 256, 8, H_, st_, lw.moe_is_lnord, sg_in_opt,
                                pre_rot ? moe_lnord_ws_.d_qx_in : nullptr,
                                pre_rot ? moe_lnord_ws_.d_alpha_in : nullptr);
     if (p_gdn) mark_b();
@@ -5069,7 +5069,7 @@ void EngineQwen4::profile_verify_m8(int iters) {
     const bool pre_rot = (sg_in_opt != nullptr);
     const bool pre_grp = (lw.moe_is_lnord && lw.moe_router.dtype == DT_BF16);
     launch_q4_moe_router_route(lw.moe_router, d_x_, lw.sh_gate, d_rlog_, d_eid_, d_ew_, d_sh_g_,
-                               T, 256, 8, H_, st_, sg_in_opt,
+                               T, 256, 8, H_, st_, lw.moe_is_lnord, sg_in_opt,
                                pre_rot ? moe_lnord_ws_.d_qx_in : nullptr,
                                pre_rot ? moe_lnord_ws_.d_alpha_in : nullptr,
                                pre_grp ? moe_lnord_ws_.d_gcount : nullptr,

@@ -96,9 +96,10 @@ void launch_q4_lm_head_tc_m8_argmax(const Q4Weight& w, const float* x, const __h
 void launch_q4_gdn_qkvz_ab(const Q4Weight& qkvz, const Q4Weight& ab_bf16,
                            const float* x, const __half* x_h,
                            float* qkvz_out, float* ab_out, int T, cudaStream_t s);
+// exact_short_rows uses the single-row FP32 dot for CUDA batches of 2 to 8 rows.
 void launch_q4_moe_router_route(const Q4Weight& router_bf16, const float* x, const float* sh_gate_w_opt,
                                 float* rlog_buf, uint32_t* d_eid, float* d_ew8, float* d_sh_g_opt,
-                                int T, int E, int K_top, int H, cudaStream_t s,
+                                int T, int E, int K_top, int H, cudaStream_t s, bool exact_short_rows,
                                 const int8_t* sg_in_opt = nullptr, int8_t* d_qx_out = nullptr,
                                 float* d_al_out = nullptr,
                                 int32_t* d_gcount_opt = nullptr, int32_t* d_gexp_opt = nullptr,
