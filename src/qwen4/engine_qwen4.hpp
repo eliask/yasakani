@@ -2,6 +2,7 @@
 // YASAKANI Qwen4-35B-A3B Standalone Engine Header (v7: DenseTurbo + Prefill TC + DFlash2 + Hybrid Lookup + Native LNORD + PLE4)
 #pragma once
 
+#include "q4_logit_bias.hpp"
 #include "q4_state_blob.hpp"
 #include <algorithm>
 #include <array>
@@ -1668,8 +1669,7 @@ class EngineQwen4 {
   const Q4SamplingParams& sampling_params() const noexcept { return samp_cfg_; }
 
   void set_suppress(const int32_t* ids, int n);
-  const std::vector<int32_t>& suppress_ids() const noexcept { return suppress_ids_; }
-  bool suppress_active() const noexcept { return suppress_active_; }
+  void set_logit_bias(const int32_t* ids, const float* biases, int n);
 
   int vocab_size() const { return V_; }
   int hidden_size() const { return H_; }
@@ -1754,10 +1754,14 @@ class EngineQwen4 {
                       bool allow_sh_overlap = true);
   void ensure_verify_buffers();
   void ensure_spec_sampling_host_buf();
-  void apply_suppress_host(float* logits) const noexcept;
-  int32_t argmax_unmasked_host(const float* logits) const noexcept;
-  int32_t resolve_unmasked_greedy_last_tok(int32_t gpu_tok);
-  void compute_slot_logits_to_host(int slot, float* h_out, bool apply_suppress = true);
+  void upload_logit_bias(const std::vector<Q4LogitBias>& bias, const std::vector<int32_t>& suppress);
+  const float* biased_logits(const float* raw);
+  void rerank_last_token();
+  int32_t output_token(int32_t token) const noexcept;
+  void copy_logits_to_host(const float* raw, float* out, bool apply_bias = true);
+  void compute_lm_head_logits(int slot);
+  const float* verify_slot_logits(int slot);
+  int32_t verify_slot_argmax(int slot, int32_t gpu_tok);
   void commit_verify_tokens(const int32_t* ids_batch, int n_commit, int pos0);
   void ensure_commit_graph();
 #if defined(YSKN_HIP_RDNA4)
@@ -1943,10 +1947,15 @@ class EngineQwen4 {
   float* d_ver_idx_k_snap_ = nullptr;     // [10, 8, 128]    (40 KB)
   int32_t* d_ver_idx_m_snap_ = nullptr;   // [10, 8, 2]      (640 B)
 
-  // Process-wide output token suppression state (applied strictly on host emission/sampling paths)
+  // Output policy is per engine and survives context resets.
   std::vector<int32_t> suppress_ids_;
-  std::vector<uint8_t> suppress_mask_;
-  bool suppress_active_ = false;
+  std::vector<Q4LogitBias> logit_bias_;
+  std::vector<int32_t> blocked_output_ids_;
+  int32_t first_unblocked_output_id_ = 0;
+  Q4LogitBias* d_logit_bias_ = nullptr;  // Two [V] banks so uploads can commit after synchronization.
+  int logit_bias_bank_ = 0;
+  int logit_bias_count_ = 0;
+  float* d_biased_logits_ = nullptr;  // [V] scratch, leaving saved frontier logits raw.
 
   // On-Demand Vision Tower + 3D MRoPE State (0 GiB VRAM in text-only mode!)
   Q4SteerEngine steer_{};

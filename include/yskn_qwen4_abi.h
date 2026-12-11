@@ -331,12 +331,26 @@ YSKN_Q4_API int32_t yskn_q4_steer_test_apply(const char* const* specs,
                                              uint64_t* out_total);
 
 /* =========================================================================
- * Optional Process-Wide Output Token Suppression (`--suppress-tokens`)
+ * Optional Output Logit Bias and Token Suppression
  * ========================================================================= */
-/* Set or clear process-wide output token IDs to suppress during generation (`n == 0` clears). */
+/* Set or clear output token IDs to suppress for this engine (`n == 0` clears). */
 YSKN_Q4_API int32_t         yskn_q4_set_suppress(yskn_q4_engine* e,
                                                  const int32_t* ids,
                                                  int32_t n);
+
+/* CUDA/HIP optional ABI v1 export. Replace this engine's sparse output logit bias.
+   The arrays contain `n` unique token IDs in [0, vocab_size) and corresponding FP32
+   biases. Finite biases are added in FP32. Negative infinity forces a score of
+   negative infinity. Duplicate IDs, NaN and positive infinity are invalid.
+   Pass `n == 0` to clear the bias (both pointers may be NULL).
+   Suppression set by yskn_q4_set_suppress takes precedence and clears separately.
+   At least one token must remain unblocked. Bias persists across context resets
+   and takes effect on the current frontier, generation and logit readouts.
+   Teacher-forcing NLL uses raw logits. */
+YSKN_Q4_API int32_t         yskn_q4_set_logit_bias(yskn_q4_engine* e,
+                                                   const int32_t* token_ids,
+                                                   const float* biases,
+                                                   int32_t n);
 
 /* =========================================================================
  * Self-Check v2 Teacher-Forcing NLL & M=1 vs M=8 Verification Extensions

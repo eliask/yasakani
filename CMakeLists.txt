@@ -202,6 +202,7 @@ endif()
 if(YSKN_WITH_QWEN4)
   set(YSKN_Q4_GPU_SRCS
     src/qwen4/q4_linear_moe.cu
+    src/qwen4/q4_logit_bias.cu
     src/qwen4/q4_hc_ple.cu
     src/qwen4/q4_gdn.cu
     src/qwen4/q4_qsa_rotg4.cu
@@ -317,6 +318,13 @@ if(YSKN_WITH_QWEN4)
     message(STATUS "YSKN_WITH_QWEN4: NVIDIA CUDA ${CUDAToolkit_VERSION} build (archs=${YSKN_Q4_CUDA_ARCHITECTURES})")
   endif()
 
+  # Logit bias uses IEEE FP32 addition, including signed zeros and subnormals.
+  if(YSKN_HIP)
+    set_property(SOURCE src/qwen4/q4_logit_bias.cu APPEND PROPERTY COMPILE_OPTIONS -fno-fast-math)
+  else()
+    set_property(SOURCE src/qwen4/q4_logit_bias.cu APPEND PROPERTY COMPILE_OPTIONS --ftz=false)
+  endif()
+
   add_library(yskn_qwen4 SHARED src/qwen4/qwen4_capi.cpp $<TARGET_OBJECTS:q4_core>)
   target_compile_definitions(yskn_qwen4 PRIVATE YSKN_Q4_BUILD NOMINMAX _CRT_SECURE_NO_WARNINGS ${_YSKN_Q4_SIM_DEFS})
   target_include_directories(yskn_qwen4 PRIVATE src/qwen4 include third_party)
@@ -352,6 +360,22 @@ if(YSKN_WITH_QWEN4)
     )
     target_compile_options(yskn_qwen4 PRIVATE -O3)
     target_link_libraries(yskn_qwen4 PRIVATE CUDA::cudart)
+  endif()
+
+  foreach(test IN ITEMS test_q4_hybrid_state test_q4_state_blob test_q4_logit_bias_args)
+    add_executable(${test} EXCLUDE_FROM_ALL src/qwen4/tests/${test}.cpp)
+    target_include_directories(${test} PRIVATE src/qwen4)
+  endforeach()
+  target_include_directories(test_q4_hybrid_state PRIVATE include third_party)
+  if(YSKN_HIP)
+    target_include_directories(test_q4_hybrid_state PRIVATE src/hip/compat "${ROCM_ROOT}/include")
+    target_compile_definitions(test_q4_hybrid_state PRIVATE __HIP_PLATFORM_AMD__=1 YSKN_HIP=1)
+  else()
+    target_include_directories(test_q4_hybrid_state PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+    add_executable(test_q4_logit_bias EXCLUDE_FROM_ALL src/qwen4/tests/test_q4_logit_bias.cu)
+    set_target_properties(test_q4_logit_bias PROPERTIES CUDA_ARCHITECTURES OFF)
+    target_compile_options(test_q4_logit_bias PRIVATE ${YSKN_Q4_GENCODE_FLAGS})
+    target_link_libraries(test_q4_logit_bias PRIVATE q4_core)
   endif()
 
   if(YSKN_QWEN4_CLI)

@@ -119,6 +119,8 @@ void launch_q4_shared_swiglu_q8(const float* gu, int32_t* qx_out, float* xsc_out
                                 int T, int I, bool contiguous_gu, cudaStream_t s);
 void launch_q4_shared_gate_add(const float* x, const float* sh_gate_w, const float* sh_g_pre_opt,
                                const float* sh_out, float* moe_out, int T, int H, cudaStream_t s);
+struct Q4LogitBias;
+cudaError_t launch_q4_logit_bias(float* logits, const Q4LogitBias* entries, int n, cudaStream_t stream);
 void launch_q4_argmax(const float* logits, int V, float* d_tmp_val, int32_t* d_tmp_idx,
                       int32_t* d_out_tok, cudaStream_t s);
 void launch_q4_argmax_batch(const float* logits, int V, int T, float* d_tmp_val, int32_t* d_tmp_idx,

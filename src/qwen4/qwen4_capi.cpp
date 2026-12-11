@@ -644,9 +644,32 @@ YSKN_Q4_API int32_t yskn_q4_set_suppress(yskn_q4_engine* e, const int32_t* ids, 
   if (!e || !e->eng || n < 0 || (n > 0 && !ids)) {
     return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_set_suppress arguments");
   }
+  const cudaError_t ce = cudaSetDevice(e->device);
+  if (ce != cudaSuccess) {
+    return set_err(YSKN_Q4_ERR_CUDA, std::string("cudaSetDevice failed: ") + cudaGetErrorString(ce));
+  }
   try {
-    cudaSetDevice(e->device);
     e->eng->set_suppress(ids, static_cast<int>(n));
+    return YSKN_Q4_OK;
+  } catch (const std::invalid_argument& ex) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, ex.what());
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_set_logit_bias(yskn_q4_engine* e, const int32_t* token_ids,
+                                          const float* biases, int32_t n) {
+  clear_err();
+  if (!e || !e->eng || n < 0 || (n > 0 && (!token_ids || !biases))) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_set_logit_bias arguments");
+  }
+  const cudaError_t ce = cudaSetDevice(e->device);
+  if (ce != cudaSuccess) {
+    return set_err(YSKN_Q4_ERR_CUDA, std::string("cudaSetDevice failed: ") + cudaGetErrorString(ce));
+  }
+  try {
+    e->eng->set_logit_bias(token_ids, biases, n);
     return YSKN_Q4_OK;
   } catch (const std::invalid_argument& ex) {
     return set_err(YSKN_Q4_ERR_INVALID_ARG, ex.what());

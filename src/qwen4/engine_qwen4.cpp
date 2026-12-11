@@ -1275,10 +1275,9 @@ void EngineQwen4::ensure_spec_sampling_host_buf() {
   ck(cudaMallocHost(&h_spec_logits_, size_t(V_) * sizeof(float)), "cudaMallocHost h_spec_logits");
 }
 
-void EngineQwen4::compute_slot_logits_to_host(int slot, float* h_out, bool apply_suppress) {
+void EngineQwen4::compute_lm_head_logits(int slot) {
   const float* x_row = d_x_ + size_t(slot) * H_;
   const __half* x_h_row = d_x_h_ + size_t(slot) * H_;
-  const float* src_dev = d_logits_;
   if (lm_head_.dtype == DT_NVFP4) {
     ck(q4_lm_head_argmax_nvfp4(dt_ws_, as_nvfp4_view(lm_head_), x_h_row, d_tok_out_, nullptr, d_logits_, false, st_),
        "spec logits nvfp4");
@@ -1288,14 +1287,21 @@ void EngineQwen4::compute_slot_logits_to_host(int slot, float* h_out, bool apply
   } else if (lm_head_.dtype == DT_LNORD_K8) {
     ck(q4_lm_head_argmax_lnord_k8(dt_ws_, as_lnord_view(lm_head_), x_row, d_tok_out_, nullptr, d_logits_, false, st_),
        "spec logits lnord");
-  } else if (d_logits_8_ != nullptr) {
-    src_dev = d_logits_8_ + size_t(slot) * V_;
   } else {
     run_linear(lm_head_, x_row, x_h_row, d_logits_, 1, false);
   }
-  ck(cudaMemcpyAsync(h_out, src_dev, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_), "spec logits d2h");
-  ck(cudaStreamSynchronize(st_), "spec logits sync");
-  if (apply_suppress) apply_suppress_host(h_out);
+}
+
+const float* EngineQwen4::verify_slot_logits(int slot) {
+  if (d_logits_8_) return d_logits_8_ + size_t(slot) * V_;
+  compute_lm_head_logits(slot);
+  return d_logits_;
+}
+
+void EngineQwen4::copy_logits_to_host(const float* raw, float* out, bool apply_bias) {
+  const float* src = apply_bias ? biased_logits(raw) : raw;
+  ck(cudaMemcpyAsync(out, src, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_), "logits d2h");
+  ck(cudaStreamSynchronize(st_), "logits sync");
 }
 
 void EngineQwen4::commit_verify_tokens(const int32_t* ids_batch, int n_commit, int pos0) {
@@ -1443,74 +1449,73 @@ void EngineQwen4::set_suppress(const int32_t* ids, int n) {
   if (n < 0 || (n > 0 && !ids)) {
     throw std::invalid_argument("Invalid yskn_q4_set_suppress arguments");
   }
-  if (n == 0) {
-    suppress_ids_.clear();
-    suppress_mask_.clear();
-    suppress_active_ = false;
-    return;
-  }
-  std::vector<uint8_t> new_mask(static_cast<size_t>(V_), 0);
   std::vector<int32_t> uniq;
-  uniq.reserve(static_cast<size_t>(n));
-  for (int i = 0; i < n; ++i) {
-    const int32_t id = ids[i];
-    if (id < 0 || id >= V_) {
-      throw std::invalid_argument("Suppress token ID out of range [0, " + std::to_string(V_) + "): " + std::to_string(id));
+  if (n > 0) {
+    std::vector<uint8_t> mask(static_cast<size_t>(V_), 0);
+    for (int i = 0; i < n; ++i) {
+      const int32_t id = ids[i];
+      if (id < 0 || id >= V_) {
+        throw std::invalid_argument("Suppress token ID out of range [0, " + std::to_string(V_) + "): " + std::to_string(id));
+      }
+      if (!mask[id]) {
+        mask[id] = 1;
+        uniq.push_back(id);
+      }
     }
-    if (!new_mask[static_cast<size_t>(id)]) {
-      new_mask[static_cast<size_t>(id)] = 1;
-      uniq.push_back(id);
+    if (V_ - static_cast<int>(uniq.size()) < 20) {
+      throw std::invalid_argument("Suppression mask must leave at least 20 unmasked tokens");
     }
+    std::sort(uniq.begin(), uniq.end());
   }
-  if (V_ - static_cast<int>(uniq.size()) < 20) {
-    throw std::invalid_argument("Suppression mask must leave at least 20 unmasked tokens");
-  }
-  std::sort(uniq.begin(), uniq.end());
-  suppress_mask_ = std::move(new_mask);
+  upload_logit_bias(logit_bias_, uniq);
   suppress_ids_ = std::move(uniq);
-  suppress_active_ = !suppress_ids_.empty();
 }
 
-void EngineQwen4::apply_suppress_host(float* logits) const noexcept {
-  if (!suppress_active_ || !logits) return;
-  for (const int32_t id : suppress_ids_) {
-    if (id >= 0 && id < V_) logits[id] = -INFINITY;
-  }
+void EngineQwen4::set_logit_bias(const int32_t* ids, const float* biases, int n) {
+  auto bias = q4_validate_logit_bias(ids, biases, n, V_);
+  upload_logit_bias(bias, suppress_ids_);
+  logit_bias_ = std::move(bias);
 }
 
-int32_t EngineQwen4::argmax_unmasked_host(const float* logits) const noexcept {
-  int32_t best_id = -1;
-  float best_val = 0.0f;
-  const bool check_mask = suppress_active_ && static_cast<int>(suppress_mask_.size()) >= V_;
-  for (int i = 0; i < V_; ++i) {
-    if (check_mask && suppress_mask_[static_cast<size_t>(i)]) continue;
-    const float v = logits[i];
-    if (!std::isfinite(v)) continue;
-    if (best_id < 0 || v > best_val) {
-      best_id = i;
-      best_val = v;
-    }
+void EngineQwen4::upload_logit_bias(const std::vector<Q4LogitBias>& bias,
+                                   const std::vector<int32_t>& suppress) {
+  auto policy = q4_output_logit_bias(bias, suppress, V_);
+  if (!policy.entries.empty()) {
+    if (!d_biased_logits_) d_biased_logits_ = static_cast<float*>(alloc_gpu(size_t(V_) * sizeof(float)));
+    if (!d_logit_bias_) d_logit_bias_ = static_cast<Q4LogitBias*>(alloc_gpu(2 * size_t(V_) * sizeof(Q4LogitBias)));
+    const int bank = 1 - logit_bias_bank_;
+    ck(cudaMemcpyAsync(d_logit_bias_ + size_t(bank) * V_, policy.entries.data(),
+                       policy.entries.size() * sizeof(Q4LogitBias), cudaMemcpyHostToDevice, st_), "logit bias upload");
+    ck(cudaStreamSynchronize(st_), "logit bias upload sync");
+    logit_bias_bank_ = bank;
   }
-  if (best_id >= 0) return best_id;
-  for (int i = 0; i < V_; ++i) {
-    if (!check_mask || !suppress_mask_[static_cast<size_t>(i)]) return i;
-  }
-  return 0;
+  logit_bias_count_ = static_cast<int>(policy.entries.size());
+  blocked_output_ids_ = std::move(policy.blocked);
+  first_unblocked_output_id_ = policy.first_unblocked;
 }
 
-int32_t EngineQwen4::resolve_unmasked_greedy_last_tok(int32_t gpu_tok) {
-  if (!suppress_active_) return gpu_tok;
-  if (gpu_tok >= 0 && gpu_tok < V_ &&
-      static_cast<int>(suppress_mask_.size()) >= V_ &&
-      !suppress_mask_[static_cast<size_t>(gpu_tok)]) {
-    return gpu_tok;
-  }
+const float* EngineQwen4::biased_logits(const float* raw) {
+  if (logit_bias_count_ == 0) return raw;
+  ck(cudaMemcpyAsync(d_biased_logits_, raw, size_t(V_) * sizeof(float), cudaMemcpyDeviceToDevice, st_), "copy raw logits");
+  ck(launch_q4_logit_bias(d_biased_logits_, d_logit_bias_ + size_t(logit_bias_bank_) * V_,
+                          logit_bias_count_, st_), "apply logit bias");
+  return d_biased_logits_;
+}
+
+void EngineQwen4::rerank_last_token() {
+  if (logit_bias_count_ == 0) return;
+  // Run after the decode graph on its stream so policy updates never change captured nodes.
   materialize_logits();
-  ensure_spec_sampling_host_buf();
-  ck(cudaMemcpyAsync(h_spec_logits_, d_logits_, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_), "suppress last d2h");
-  ck(cudaStreamSynchronize(st_), "suppress last sync");
-  apply_suppress_host(h_spec_logits_);
-  return argmax_unmasked_host(h_spec_logits_);
+  launch_q4_argmax(biased_logits(d_logits_), V_, d_arg_val_, d_arg_idx_, d_tok_out_, st_);
+  ck(cudaGetLastError(), "biased argmax");
+}
+
+int32_t EngineQwen4::output_token(int32_t token) const noexcept {
+  if (token >= 0 && token < V_ &&
+      !std::binary_search(blocked_output_ids_.begin(), blocked_output_ids_.end(), token)) {
+    return token;
+  }
+  return first_unblocked_output_id_;
 }
 
 void EngineQwen4::unload_vision() {
@@ -3332,6 +3337,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
   }
   int32_t next_tok = 0;
   logits_dirty_ = false;
+  rerank_last_token();
   ck(cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "prefill tok_out");
   // Overlap CPU N-gram index build behind GPU completion of final prefill chunk (0 ms TTFT overhead, zero chunk jitter!)
   if (appended_off < N) {
@@ -3341,12 +3347,11 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
   ck(cudaStreamSynchronize(st_), "prefill sync");
   ple_stage_busy_ = false;
   check_prefill_cancel();
-  next_tok = resolve_unmasked_greedy_last_tok(next_tok);
   if (do_pf_prof) g_pf_prof.finish_and_print(N, st_);
   if (capture_prompt_ckpt && N > 0) {
     capture_prompt_boundary_checkpoint();
   }
-  return next_tok;
+  return output_token(next_tok);
 }
 
 int32_t EngineQwen4::prefill_multimodal(
@@ -3481,6 +3486,7 @@ int32_t EngineQwen4::prefill_multimodal(
 
   int32_t next_tok = 0;
   logits_dirty_ = false;
+  rerank_last_token();
   ck(cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "mm tok_out");
   hybrid_.append_tokens(ids.data(), N);
   ck(cudaStreamSynchronize(st_), "mm sync");
@@ -3488,8 +3494,7 @@ int32_t EngineQwen4::prefill_multimodal(
   check_mm_cancel();
   invalidate_checkpoints();
   reset_token_history(pos_);
-  next_tok = resolve_unmasked_greedy_last_tok(next_tok);
-  return next_tok;
+  return output_token(next_tok);
 }
 
 int32_t EngineQwen4::decode_one(int32_t tok_id, bool use_graph, bool update_draft) {
@@ -3545,10 +3550,11 @@ int32_t EngineQwen4::decode_one(int32_t tok_id, bool use_graph, bool update_draf
 #else
   logits_dirty_ = false;
 #endif
+  rerank_last_token();
   ck(cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "dec tok_out");
   ck(cudaStreamSynchronize(st_), "dec sync");
   ple_stage_busy_ = false;
-  return resolve_unmasked_greedy_last_tok(next_tok);
+  return output_token(next_tok);
 }
 
 SpecRoundResult EngineQwen4::decode_speculative_round(
@@ -3569,15 +3575,8 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
     if (samp_cfg_.stochastic()) {
       materialize_logits();
       ensure_spec_sampling_host_buf();
-      ck(cudaMemcpyAsync(h_spec_logits_, d_logits_, size_t(V_) * sizeof(float),
-                         cudaMemcpyDeviceToHost, st_), "spec fallback logits d2h");
-      ck(cudaStreamSynchronize(st_), "spec fallback logits sync");
-      apply_suppress_host(h_spec_logits_);
-      nxt = q4_sample_from_logits(h_spec_logits_, V_, samp_cfg_, rng_, spec_dist_scratch_);
-      if (suppress_active_ && static_cast<int>(suppress_mask_.size()) >= V_ &&
-          (nxt < 0 || nxt >= V_ || suppress_mask_[static_cast<size_t>(nxt)])) {
-        nxt = argmax_unmasked_host(h_spec_logits_);
-      }
+      copy_logits_to_host(d_logits_, h_spec_logits_);
+      nxt = output_token(q4_sample_from_logits(h_spec_logits_, V_, samp_cfg_, rng_, spec_dist_scratch_));
     }
     if (out_tokens && max_out > 0) out_tokens[0] = nxt;
     res.n_tokens = 1;
@@ -3954,28 +3953,17 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
   const int32_t* ver_toks   = h_ver_pin_ + 8;  // [0..7]
 
   // 3. Exact Verification + Stop-Token Handling:
-  //    - temperature <= 0.0: 100% untouched greedy fast path (zero extra overhead!).
+  //    - temperature <= 0.0: GPU argmax, with per-slot reranking when an output policy is active.
   //    - temperature >  0.0: exact lossless Leviathan et al. (2023) Theorem 1 rejection sampling
-  //      for deterministic drafts (reuses single d_logits_ buffer -> 0 B extra VRAM!).
+  //      for deterministic drafts.
   const int draft_cap = use_lookup ? std::min(lprop.n_cand, draft_cap_req) : draft_cap_req;
 #endif
   int n_draft_acc = 0;
   bool hit_stop = false;
   int n_emit = 0;
   if (!samp_cfg_.stochastic()) {
-    auto pick_unmasked_slot = [&](int slot, int32_t gpu_tok) -> int32_t {
-      if (!suppress_active_) return gpu_tok;
-      if (gpu_tok >= 0 && gpu_tok < V_ &&
-          static_cast<int>(suppress_mask_.size()) >= V_ &&
-          !suppress_mask_[static_cast<size_t>(gpu_tok)]) {
-        return gpu_tok;
-      }
-      ensure_spec_sampling_host_buf();
-      compute_slot_logits_to_host(slot, h_spec_logits_);
-      return argmax_unmasked_host(h_spec_logits_);
-    };
     for (int k = 0; k < draft_cap; ++k) {
-      const int32_t tok = pick_unmasked_slot(k, ver_toks[k]);
+      const int32_t tok = verify_slot_argmax(k, ver_toks[k]);
       if (out_tokens) out_tokens[n_emit] = tok;
       ++n_emit;
       if (is_stop(tok)) {
@@ -3989,7 +3977,7 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
       }
     }
     if (!hit_stop && n_draft_acc == draft_cap && n_emit < max_out) {
-      const int32_t bonus_tok = pick_unmasked_slot(draft_cap, ver_toks[draft_cap]);
+      const int32_t bonus_tok = verify_slot_argmax(draft_cap, ver_toks[draft_cap]);
       if (out_tokens) out_tokens[n_emit] = bonus_tok;
       ++n_emit;
       if (is_stop(bonus_tok)) hit_stop = true;
@@ -3997,12 +3985,12 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
   } else {
     ensure_spec_sampling_host_buf();
     for (int k = 0; k < draft_cap; ++k) {
-      compute_slot_logits_to_host(k, h_spec_logits_);
+      copy_logits_to_host(verify_slot_logits(k), h_spec_logits_);
       Q4SpecAcceptResult vr = q4_speculative_verify_slot(
           h_spec_logits_, V_, drafted[k], samp_cfg_, rng_, spec_dist_scratch_);
-      if (suppress_active_ && static_cast<int>(suppress_mask_.size()) >= V_ &&
-          (vr.token < 0 || vr.token >= V_ || suppress_mask_[static_cast<size_t>(vr.token)])) {
-        vr.token = argmax_unmasked_host(h_spec_logits_);
+      const int32_t allowed = output_token(vr.token);
+      if (allowed != vr.token) {
+        vr.token = allowed;
         vr.accepted = (vr.token == drafted[k]);
       }
       if (out_tokens) out_tokens[n_emit] = vr.token;
@@ -4019,13 +4007,9 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
       }
     }
     if (!hit_stop && n_draft_acc == draft_cap && n_emit < max_out) {
-      compute_slot_logits_to_host(draft_cap, h_spec_logits_);
-      int32_t bonus_tok = q4_sample_from_logits(
-          h_spec_logits_, V_, samp_cfg_, rng_, spec_dist_scratch_);
-      if (suppress_active_ && static_cast<int>(suppress_mask_.size()) >= V_ &&
-          (bonus_tok < 0 || bonus_tok >= V_ || suppress_mask_[static_cast<size_t>(bonus_tok)])) {
-        bonus_tok = argmax_unmasked_host(h_spec_logits_);
-      }
+      copy_logits_to_host(verify_slot_logits(draft_cap), h_spec_logits_);
+      const int32_t bonus_tok = output_token(q4_sample_from_logits(
+          h_spec_logits_, V_, samp_cfg_, rng_, spec_dist_scratch_));
       if (out_tokens) out_tokens[n_emit] = bonus_tok;
       ++n_emit;
       if (is_stop(bonus_tok)) hit_stop = true;
@@ -4124,26 +4108,24 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
 
 void EngineQwen4::materialize_logits() {
   if (!logits_dirty_) return;
-  const float* x_row = d_x_ + size_t(last_logits_slot_) * H_;
-  const __half* x_h_row = d_x_h_ + size_t(last_logits_slot_) * H_;
-  if (lm_head_.dtype == DT_NVFP4) {
-    ck(q4_lm_head_argmax_nvfp4(dt_ws_, as_nvfp4_view(lm_head_), x_h_row, d_tok_out_, nullptr, d_logits_, false, st_), "lazy logits nvfp4");
-  } else if (lm_head_.dtype == DT_Q8_32) {
-    ck(q4_lm_head_argmax_q8(dt_ws_, as_q8_view(lm_head_), x_row, d_tok_out_, nullptr, d_logits_, false, st_), "lazy logits q8");
-  } else if (lm_head_.dtype == DT_LNORD_K8) {
-    ck(q4_lm_head_argmax_lnord_k8(dt_ws_, as_lnord_view(lm_head_), x_row, d_tok_out_, nullptr, d_logits_, false, st_), "lazy logits lnord");
-  } else {
-    run_linear(lm_head_, x_row, x_h_row, d_logits_, 1, false);
-  }
+  compute_lm_head_logits(last_logits_slot_);
   logits_dirty_ = false;
+}
+
+int32_t EngineQwen4::verify_slot_argmax(int slot, int32_t gpu_tok) {
+  if (logit_bias_count_ == 0) return gpu_tok;
+  const float* logits = biased_logits(verify_slot_logits(slot));
+  launch_q4_argmax(logits, V_, d_arg_val_, d_arg_idx_, d_tok_out_, st_);
+  ck(cudaGetLastError(), "biased verify argmax");
+  ck(cudaMemcpyAsync(&gpu_tok, d_tok_out_, sizeof(gpu_tok), cudaMemcpyDeviceToHost, st_), "verify argmax d2h");
+  ck(cudaStreamSynchronize(st_), "verify argmax sync");
+  return output_token(gpu_tok);
 }
 
 void EngineQwen4::get_logits(std::vector<float>& out) {
   materialize_logits();
   out.resize(V_);
-  ck(cudaMemcpyAsync(out.data(), d_logits_, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_), "get_logits");
-  ck(cudaStreamSynchronize(st_), "get_logits sync");
-  apply_suppress_host(out.data());
+  copy_logits_to_host(d_logits_, out.data());
 }
 
 void EngineQwen4::verify_batch_logits(
@@ -4168,24 +4150,16 @@ void EngineQwen4::verify_batch_logits(
   }
 
   auto scan_row_top1 = [&](const float* row, int32_t& out_id, float& out_val) {
-    int32_t best_id = -1;
-    float best_val = 0.0f;
-    const bool check_mask = suppress_active_ && static_cast<int>(suppress_mask_.size()) >= V_;
+    int32_t best_id = 0;
+    float best_val = -INFINITY;
     for (int v = 0; v < V_; ++v) {
-      if (check_mask && suppress_mask_[static_cast<size_t>(v)]) continue;
-      const float x = row[v];
-      if (!std::isfinite(x)) continue;
-      if (best_id < 0 || x > best_val) {
-        best_id = static_cast<int32_t>(v);
-        best_val = x;
+      if (row[v] > best_val) {
+        best_id = v;
+        best_val = row[v];
       }
     }
-    if (best_id < 0) {
-      best_id = argmax_unmasked_host(row);
-      best_val = (best_id >= 0 && best_id < V_) ? row[best_id] : std::numeric_limits<float>::quiet_NaN();
-    }
-    out_id = best_id;
-    out_val = best_val;
+    out_id = output_token(best_id);
+    out_val = row[out_id];
   };
 
   if (pos_ + 8 <= max_ctx_ && (!loop_.on || loop_.max_tokens >= 8)) {
@@ -4206,11 +4180,11 @@ void EngineQwen4::verify_batch_logits(
     forward_tokens(8, true, nullptr, need_gcap, /*verify_m8=*/true);
     ck(cudaGetLastError(), "verify_batch_logits forward_tokens");
 
-    if (logits_out || top1_val_out || suppress_active_) {
+    if (logits_out || top1_val_out) {
       if (!logits_out) ensure_spec_sampling_host_buf();
       for (int k = 0; k < n; ++k) {
         float* row = logits_out ? (logits_out + size_t(k) * size_t(V_)) : h_spec_logits_;
-        compute_slot_logits_to_host(k, row, /*apply_suppress=*/true);
+        copy_logits_to_host(verify_slot_logits(k), row);
         if (argmax_out || top1_val_out) {
           int32_t best_id = 0;
           float best_val = 0.0f;
@@ -4228,7 +4202,7 @@ void EngineQwen4::verify_batch_logits(
       ck(cudaStreamSynchronize(st_), "verify_batch sync");
       ple_stage_busy_ = false;
       if (argmax_out) {
-        for (int k = 0; k < n; ++k) argmax_out[k] = h_ver_pin_[kVerMaxT + k];
+        for (int k = 0; k < n; ++k) argmax_out[k] = verify_slot_argmax(k, h_ver_pin_[kVerMaxT + k]);
       }
     }
 
@@ -4245,9 +4219,7 @@ void EngineQwen4::verify_batch_logits(
     if (logits_out || top1_val_out) {
       materialize_logits();
       float* row = logits_out ? (logits_out + size_t(k) * size_t(V_)) : h_spec_logits_;
-      ck(cudaMemcpyAsync(row, d_logits_, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_), "verify_batch tail d2h");
-      ck(cudaStreamSynchronize(st_), "verify_batch tail sync");
-      apply_suppress_host(row);
+      copy_logits_to_host(d_logits_, row);
       if (argmax_out || top1_val_out) {
         int32_t best_id = 0;
         float best_val = 0.0f;
@@ -4368,7 +4340,7 @@ void EngineQwen4::verify_nll(
       ck(cudaGetLastError(), "verify_nll forward_tokens");
 
       for (int k = 0; k < chunk; ++k) {
-        compute_slot_logits_to_host(k, h_spec_logits_, /*apply_suppress=*/false);
+        copy_logits_to_host(verify_slot_logits(k), h_spec_logits_, /*apply_bias=*/false);
         eval_row(h_spec_logits_, tokens[eval_start + done + k + 1], done + k);
       }
       ple_stage_busy_ = false;
@@ -4379,9 +4351,7 @@ void EngineQwen4::verify_nll(
       for (int k = 0; k < chunk; ++k) {
         (void)decode_one(chunk_toks[k], /*use_graph=*/false, /*update_draft=*/true);
         materialize_logits();
-        ck(cudaMemcpyAsync(h_spec_logits_, d_logits_, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_),
-           "verify_nll tail d2h");
-        ck(cudaStreamSynchronize(st_), "verify_nll tail sync");
+        copy_logits_to_host(d_logits_, h_spec_logits_, /*apply_bias=*/false);
         eval_row(h_spec_logits_, tokens[eval_start + done + k + 1], done + k);
       }
     }

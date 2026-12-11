@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import ctypes as C
 import math
+import operator
 import os
 import sys
 import threading
+from numbers import Real
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -378,6 +380,10 @@ SUPPRESS_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     "yskn_q4_set_suppress": ([P, C.POINTER(I32), I32], I32),
 }
 
+LOGIT_BIAS_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_set_logit_bias": ([P, C.POINTER(I32), C.POINTER(F32), I32], I32),
+}
+
 # Additive selfcheck v2 verification C ABI extensions (bound optionally so legacy 31-export DLLs
 # keep supports_verify_nll=False / supports_verify_batch_logits=False and trigger Python fallbacks).
 VERIFY_SIGNATURES: Dict[str, Tuple[list, Any]] = {
@@ -667,6 +673,7 @@ class Qwen4NativeLib:
             STEER_STATS_SIGNATURES,
             STEER_TEST_SIGNATURES,
             SUPPRESS_SIGNATURES,
+            LOGIT_BIAS_SIGNATURES,
             VERIFY_SIGNATURES,
         ):
             for name, (argtypes, restype) in sig_map.items():
@@ -730,6 +737,10 @@ class Qwen4NativeLib:
     @property
     def supports_suppress(self) -> bool:
         return all(name in self.fn for name in SUPPRESS_SIGNATURES)
+
+    @property
+    def supports_logit_bias(self) -> bool:
+        return "yskn_q4_set_logit_bias" in self.fn
 
     @property
     def supports_verify_nll(self) -> bool:
@@ -865,6 +876,7 @@ class Qwen4Engine:
         self._suppress_ids: Tuple[int, ...] = ()
         self._suppress_set: frozenset[int] = frozenset()
         self._suppress_arr: Optional[np.ndarray] = None
+        self._logit_bias_active = False
         self._cached_steer_count: int = 0
         self._cached_cast_stats: Tuple[int, int] = (0, 0)
 
@@ -998,6 +1010,10 @@ class Qwen4Engine:
         return self.lib.supports_suppress
 
     @property
+    def supports_logit_bias(self) -> bool:
+        return self.lib.supports_logit_bias
+
+    @property
     def supports_verify_nll(self) -> bool:
         return self.lib.supports_verify_nll
 
@@ -1049,6 +1065,62 @@ class Qwen4Engine:
             if self._suppress_ids != prev_ids:
                 self._invalidate_conv_cache_locked()
             return len(self._suppress_ids)
+
+    def set_logit_bias(
+        self, token_ids: Optional[Sequence[int]] = None, biases: Optional[Sequence[float]] = None
+    ) -> int:
+        """Replace the per-engine output bias and return the number of entries.
+
+        Token IDs must be unique integers in `[0, vocab_size)`. Finite biases
+        are added in FP32, and negative infinity blocks a token. Legacy token
+        suppression takes precedence. Pass empty sequences or omit both
+        arguments to clear the bias. The policy survives context resets and
+        applies to the current frontier, generation and logit readouts.
+        """
+        ids = [] if token_ids is None else list(token_ids)
+        values = [] if biases is None else list(biases)
+        n = len(ids)
+        if n != len(values) or n > self.vocab_size:
+            raise Qwen4Error("logit bias requires equally sized token IDs and biases within vocabulary size")
+
+        ids_arr = np.empty(n, dtype=np.int32)
+        bias_arr = np.empty(n, dtype=np.float32)
+        seen = set()
+        for i, (token, value) in enumerate(zip(ids, values)):
+            try:
+                token_id = operator.index(token)
+            except TypeError as exc:
+                raise Qwen4Error("logit bias token IDs must be integers") from exc
+            if token_id < 0 or token_id >= self.vocab_size:
+                raise Qwen4Error(f"logit bias token ID {token_id} out of range [0, {self.vocab_size})")
+            if token_id in seen:
+                raise Qwen4Error(f"duplicate logit bias token ID {token_id}")
+            if not isinstance(value, Real):
+                raise Qwen4Error("logit bias must be a finite FP32 number or negative infinity")
+            try:
+                bias = float(value)
+            except OverflowError as exc:
+                raise Qwen4Error("logit bias must be a finite FP32 number or negative infinity") from exc
+            bias_f32 = F32(bias).value
+            if not (math.isfinite(bias_f32) or value == -math.inf):
+                raise Qwen4Error("logit bias must be a finite FP32 number or negative infinity")
+            ids_arr[i] = token_id
+            bias_arr[i] = bias_f32
+            seen.add(token_id)
+
+        with self._lock:
+            self._need_open()
+            if not self.supports_logit_bias:
+                raise Qwen4Error("loaded yskn_qwen4 library does not export yskn_q4_set_logit_bias")
+            rc = int(self._f["yskn_q4_set_logit_bias"](
+                self._handle, _i32_ptr(ids_arr) if n else C.POINTER(I32)(),
+                _f32_ptr(bias_arr) if n else C.POINTER(F32)(), n
+            ))
+            self._check(rc, "yskn_q4_set_logit_bias")
+            self._logit_bias_active = n > 0
+            self._last_pred = None
+            self._invalidate_conv_cache_locked()
+            return n
 
     def loop_info(self) -> Tuple[int, float]:
         """Return active Looped-Qwen4 ``(passes, omega)``; gracefully returns ``(1, 0.0)`` on older DLLs."""
@@ -1846,7 +1918,7 @@ class Qwen4Engine:
                     self._reset_after_error()
                     raise
                 self._fed_ids.extend(int(x) for x in arr[:-1].tolist())
-                self._last_pred = int(argmax_arr[-1])
+                self._last_pred = None if self._logit_bias_active else int(argmax_arr[-1])
                 self._had_cancel = False
                 return {
                     "nll": nll_arr,
