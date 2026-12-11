@@ -1587,6 +1587,8 @@ struct SpecRoundResult {
   bool stopped = false;
 };
 
+struct LogitTile;
+
 class EngineQwen4 {
  public:
   EngineQwen4(const std::string& yq4_path, const std::string& ple_path,
@@ -1634,6 +1636,8 @@ class EngineQwen4 {
   void profile_decode(int iters = 16);
   void profile_verify_m8(int iters = 16);
   void get_logits(std::vector<float>& out);
+  void get_selected_logits(const int32_t* token_ids, int n_tokens, float* out_logits);
+  void get_topk_logits(int k, int32_t* out_ids, float* out_vals);
   void verify_nll(const int32_t* tokens, int32_t n_tokens, int32_t eval_start,
                   float* nll_out, int32_t* argmax_out, float* margin_out,
                   int32_t* nonfinite_out);
@@ -1868,6 +1872,7 @@ class EngineQwen4 {
   static constexpr int kTmax = 512;
   static constexpr int kVerMaxT = 8;
 #endif
+  static constexpr int kArgScratchSize = kVerMaxT * 1024;
   int32_t *d_ids_ = nullptr, *d_pos0_ = nullptr, *d_tok_out_ = nullptr;
   float *d_H_ = nullptr, *d_Hn_ = nullptr, *d_hc_lo_ = nullptr, *d_hc_inj_ = nullptr;
 #if defined(YSKN_HIP_RDNA4)
@@ -1899,8 +1904,9 @@ class EngineQwen4 {
   float *d_sh_gu_ = nullptr, *d_sh_act_ = nullptr, *d_sh_out_ = nullptr;
   uint32_t* d_eid_ = nullptr;
   float* d_logits_ = nullptr;     // [V] for T=1 / prefill last token
-  float* d_arg_val_ = nullptr;    // [8 * 256] for T=1..8 argmax
-  int32_t* d_arg_idx_ = nullptr;  // [8 * 256]
+  float* d_arg_val_ = nullptr;    // [kArgScratchSize] for argmax and logit readout
+  int32_t* d_arg_idx_ = nullptr;  // [kArgScratchSize]
+  LogitTile* d_logit_tiles_ = nullptr;
   int32_t* d_bar_ = nullptr;
   int8_t* d_lnord_qx_ = nullptr;  // [kTmax, 4096] for LNORD Dense prefill
   float* d_lnord_al_ = nullptr;   // [kTmax, 8]

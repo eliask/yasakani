@@ -3,6 +3,7 @@
 // (v7: DenseTurbo 1-KRN Out+HC / 1-KRN HC_pre / 1020-CTA Head + Prefill BF16-TC + DFlash2 + Native LNORD + PLE4)
 #include "engine_qwen4.hpp"
 #include "q4_h2d_stage.hpp"
+#include "q4_logit_readout.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -954,8 +955,8 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
   d_sh_act_h_ = static_cast<__half*>(alloc_gpu(size_t(kTmax) * 512 * 2));
   d_sh_out_ = static_cast<float*>(alloc_gpu(size_t(kTmax) * 2048 * 4));
   d_logits_ = static_cast<float*>(alloc_gpu(size_t(V_) * sizeof(float)));
-  d_arg_val_ = static_cast<float*>(alloc_gpu(size_t(kVerMaxT) * 1024 * sizeof(float)));
-  d_arg_idx_ = static_cast<int32_t*>(alloc_gpu(size_t(kVerMaxT) * 1024 * sizeof(int32_t)));
+  d_arg_val_ = static_cast<float*>(alloc_gpu(kArgScratchSize * sizeof(float)));
+  d_arg_idx_ = static_cast<int32_t*>(alloc_gpu(kArgScratchSize * sizeof(int32_t)));
   d_bar_ = static_cast<int32_t*>(alloc_gpu(1024 * sizeof(int32_t)));
   if (has_lnord_) {
     d_lnord_qx_ = static_cast<int8_t*>(alloc_gpu(size_t(kTmax) * 4096));
@@ -4144,6 +4145,42 @@ void EngineQwen4::get_logits(std::vector<float>& out) {
   ck(cudaMemcpyAsync(out.data(), d_logits_, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_), "get_logits");
   ck(cudaStreamSynchronize(st_), "get_logits sync");
   apply_suppress_host(out.data());
+}
+
+void EngineQwen4::get_selected_logits(const int32_t* token_ids, int n_tokens, float* out_logits) {
+  materialize_logits();
+  cudaError_t status = cudaSuccess;
+  for (int offset = 0; offset < n_tokens;) {
+    const int count = std::min(n_tokens - offset, kArgScratchSize);
+    status = cudaMemcpyAsync(d_arg_idx_, token_ids + offset, count * sizeof(int32_t), cudaMemcpyHostToDevice, st_);
+    if (status != cudaSuccess) break;
+    status = launch_q4_gather_logits(d_logits_, d_arg_idx_, count, d_arg_val_, st_);
+    if (status != cudaSuccess) break;
+    status = cudaMemcpyAsync(out_logits + offset, d_arg_val_, count * sizeof(float), cudaMemcpyDeviceToHost, st_);
+    if (status != cudaSuccess) break;
+    offset += count;
+  }
+  // Drain any queued host buffer transfers even if a later operation failed.
+  const cudaError_t sync = cudaStreamSynchronize(st_);
+  ck(status, "get_selected_logits");
+  ck(sync, "get_selected_logits sync");
+}
+
+void EngineQwen4::get_topk_logits(int k, int32_t* out_ids, float* out_vals) {
+  if (!d_logit_tiles_) {
+    d_logit_tiles_ = static_cast<LogitTile*>(alloc_gpu(size_t(logit_tile_count(V_)) * sizeof(LogitTile)));
+  }
+  materialize_logits();
+  cudaError_t status = launch_q4_topk_logits(d_logits_, V_, k, d_logit_tiles_, d_arg_idx_, d_arg_val_, st_);
+  if (status == cudaSuccess) {
+    status = cudaMemcpyAsync(out_ids, d_arg_idx_, k * sizeof(int32_t), cudaMemcpyDeviceToHost, st_);
+  }
+  if (status == cudaSuccess) {
+    status = cudaMemcpyAsync(out_vals, d_arg_val_, k * sizeof(float), cudaMemcpyDeviceToHost, st_);
+  }
+  const cudaError_t sync = cudaStreamSynchronize(st_);
+  ck(status, "get_topk_logits");
+  ck(sync, "get_topk_logits sync");
 }
 
 void EngineQwen4::verify_batch_logits(

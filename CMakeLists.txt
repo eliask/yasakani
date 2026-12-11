@@ -201,6 +201,7 @@ endif()
 
 if(YSKN_WITH_QWEN4)
   set(YSKN_Q4_GPU_SRCS
+    src/qwen4/q4_logit_readout.cu
     src/qwen4/q4_linear_moe.cu
     src/qwen4/q4_hc_ple.cu
     src/qwen4/q4_gdn.cu

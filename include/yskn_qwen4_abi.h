@@ -28,6 +28,7 @@ extern "C" {
 #define YSKN_Q4_HIDDEN_SIZE          2048
 #define YSKN_Q4_NUM_LAYERS           40
 #define YSKN_Q4_MAX_NATIVE_CTX       1048576
+#define YSKN_Q4_MAX_LOGITS_TOPK       64
 
 /* Per-token KV + Indexer cache footprint (10 QSA layers, 2 KV heads, head_dim=256). */
 #define YSKN_Q4_ROTG4_KV_BYTES_TOK   5440   /* 10L * 2(K,V) * 2H * (128B payload + 8B scale) */
@@ -171,6 +172,24 @@ YSKN_Q4_API int32_t         yskn_q4_step_draft(yskn_q4_engine* e,
 YSKN_Q4_API int32_t         yskn_q4_get_logits(yskn_q4_engine* e,
                                                float* out_logits,
                                                int32_t vocab_size);
+
+/* Optional GPU readout exports. Both calls block until the host outputs are ready. */
+
+/* Gather raw FP32 logits from the current frontier. Requires a nonempty context and 1 <= n_tokens <= vocab_size.
+   token_ids and out_logits must each hold n_tokens elements in distinct buffers. IDs must be in [0, vocab_size).
+   Output follows input order and preserves duplicates. Sampling and token suppression do not affect the scores. */
+YSKN_Q4_API int32_t         yskn_q4_get_selected_logits(yskn_q4_engine* e,
+                                                         const int32_t* token_ids,
+                                                         int32_t n_tokens,
+                                                         float* out_logits);
+
+/* Read the k largest raw FP32 frontier logits. Requires a nonempty context and
+   1 <= k <= min(vocab_size, YSKN_Q4_MAX_LOGITS_TOPK). Both output buffers must hold k elements and be distinct.
+   Sorts by descending logit, with NaNs last and ties resolved by ascending token ID. */
+YSKN_Q4_API int32_t         yskn_q4_get_topk_logits(yskn_q4_engine* e,
+                                                     int32_t k,
+                                                     int32_t* out_ids,
+                                                     float* out_vals);
 
 /* Offline/startup parity self-check: resets engine, prefills `prompt_ids[0..n_prompt)`, collects up to `max_chks`
    layer checksums into `out_chks` (writing actual count to `*out_n_chks`), then runs greedy decode for `n_steps`
