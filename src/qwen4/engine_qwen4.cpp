@@ -2932,7 +2932,8 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
     launch_q4_embed_inject_vision(d_H_, d_vis_bf16, d_vis_pos_idx, n_vis_toks, H_, st_);
   }
 
-  const bool sparse_now = (pos_ + T > 2051);
+  // Prepare indices if the last row needs them. Split attention selects per row.
+  const bool sparse_now = q4_qsa_is_sparse(pos_ + T - 1);
   const int max_groups_cap = (sparse_gcap_override > 0) ? sparse_gcap_override : ((pos_ + T) / 4);
 
 #if defined(YSKN_HIP_RDNA4)
@@ -3274,7 +3275,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
     // sparse long-context chunks (pos >= 2048) use kTmax=2048 to halve MoE weight bandwidth
     int cap = (pos_ < 2048) ? std::min(1024, kTmax) : idx_chunk_cap;
 #else
-    int cap = (pos_ + kTmax > 2051) ? idx_chunk_cap : kTmax;
+    int cap = q4_qsa_is_sparse(pos_ + kTmax - 1) ? idx_chunk_cap : kTmax;
 #endif
     cap = std::min(cap, loop_chunk_cap);
     const int T = std::min(cap, N - off);
@@ -3437,7 +3438,7 @@ int32_t EngineQwen4::prefill_multimodal(
   int vis_cursor = 0;
   while (off < N) {
     check_mm_cancel();
-    int cap = (pos_ + kTmax > 2051) ? idx_chunk_cap : kTmax;
+    int cap = q4_qsa_is_sparse(pos_ + kTmax - 1) ? idx_chunk_cap : kTmax;
     cap = std::min(cap, loop_chunk_cap);
     const int T = std::min(cap, N - off);
     const bool is_last = (off + T == N);
@@ -3507,7 +3508,7 @@ int32_t EngineQwen4::decode_one(int32_t tok_id, bool use_graph, bool update_draf
     throw std::runtime_error("EngineQwen4::decode_one exceeds max_ctx");
   }
   maybe_capture_rolling_checkpoint();
-  const bool sparse_now = (pos_ + 1 > 2051);
+  const bool sparse_now = q4_qsa_is_sparse(pos_);
   const int cur_groups = (pos_ + 1) / 4;
   const int max_groups_alloc = (max_ctx_ + 3) / 4;
   const int need_gcap = sparse_now ? std::min(max_groups_alloc, ((cur_groups + 4095) / 4096) * 4096) : 0;
@@ -3609,7 +3610,7 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
 #endif
 
   // Helper to lazily capture/launch the Verify-Only M=8 CUDA Graph (shared by Hybrid Lookup hits & PLE_MMAP!)
-  const bool sparse_now = (pos0 + 8 > 2051);
+  const bool sparse_now = q4_qsa_is_sparse(pos0 + 7);
   const int cur_groups = (pos0 + 8) / 4;
   const int max_groups_alloc = (max_ctx_ + 3) / 4;
   const int need_gcap = sparse_now ? std::min(max_groups_alloc, ((cur_groups + 4095) / 4096) * 4096) : 0;
@@ -3643,7 +3644,7 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
 
 #if defined(YSKN_HIP_RDNA4)
   bool did_m16_verify = false;
-  const bool sparse_now16 = (pos0 + 16 > 2051);
+  const bool sparse_now16 = q4_qsa_is_sparse(pos0 + 15);
   const int cur_groups16 = (pos0 + 16) / 4;
   const int need_gcap16 = sparse_now16 ? std::min(max_groups_alloc, ((cur_groups16 + 4095) / 4096) * 4096) : 0;
   auto run_verify_only_m16 = [&]() {
@@ -4206,7 +4207,7 @@ void EngineQwen4::verify_batch_logits(
     for (int i = n; i < 8; ++i) ids8[i] = tokens[n - 1];
 
     const int pos0 = pos_;
-    const bool sparse_now = (pos0 + 8 > 2051);
+    const bool sparse_now = q4_qsa_is_sparse(pos0 + 7);
     const int cur_groups = (pos0 + 8) / 4;
     const int max_groups_alloc = (max_ctx_ + 3) / 4;
     const int need_gcap = sparse_now ? std::min(max_groups_alloc, ((cur_groups + 4095) / 4096) * 4096) : 0;
@@ -4367,7 +4368,7 @@ void EngineQwen4::verify_nll(
       for (int i = chunk; i < 8; ++i) ids8[i] = chunk_toks[chunk - 1];
 
       const int pos0 = pos_;
-      const bool sparse_now = (pos0 + 8 > 2051);
+      const bool sparse_now = q4_qsa_is_sparse(pos0 + 7);
       const int cur_groups = (pos0 + 8) / 4;
       const int max_groups_alloc = (max_ctx_ + 3) / 4;
       const int need_gcap = sparse_now ? std::min(max_groups_alloc, ((cur_groups + 4095) / 4096) * 4096) : 0;
@@ -4411,7 +4412,7 @@ void EngineQwen4::profile_decode(int iters) {
     double tot_wall_ms = 0.0;
     int32_t tok = 1000;
     for (int it = -4; it < iters; ++it) {
-      const bool sparse_now = (pos_ + 1 > 2051);
+      const bool sparse_now = q4_qsa_is_sparse(pos_);
       const int max_groups_cap = sparse_now ? std::min((max_ctx_ + 3) / 4, (((pos_ + 1) / 4 + 4095) / 4096) * 4096) : 0;
       ck(cudaMemcpyAsync(d_ids_, &tok, sizeof(int32_t), cudaMemcpyHostToDevice, st_), "p id");
       ck(cudaMemcpyAsync(d_pos0_, &pos_, sizeof(int32_t), cudaMemcpyHostToDevice, st_), "p pos0");
@@ -4479,7 +4480,7 @@ void EngineQwen4::profile_decode(int iters) {
   int32_t* hn_qx_dst = hc_is_q8_ ? d_Hn_qx_ : nullptr;
   float* hn_xsc_dst = hc_is_q8_ ? d_Hn_xsc_ : nullptr;
 
-  const bool sparse_now = (pos_ + 1 > 2051);
+  const bool sparse_now = q4_qsa_is_sparse(pos_);
   const int max_groups_cap = sparse_now ? std::min((max_ctx_ + 3) / 4, (((pos_ + 1) / 4 + 4095) / 4096) * 4096) : 0;
 
   cudaGraph_t graph = nullptr;
@@ -4823,7 +4824,7 @@ void EngineQwen4::profile_verify_m8(int iters) {
         ck(cudaEventSynchronize(c_end), "drSync");
         if (it >= 0) { float dms = 0.0f; ck(cudaEventElapsedTime(&dms, c_start, c_end), "drEl"); tot_draft_ms += dms; }
       }
-      const bool sparse_now = (pos_ + 8 > 2051);
+      const bool sparse_now = q4_qsa_is_sparse(pos_ + 7);
       const int max_groups_cap = sparse_now ? std::min((max_ctx_ + 3) / 4, (((pos_ + 8) / 4 + 4095) / 4096) * 4096) : 0;
       ck(cudaMemcpyAsync(d_ids_, ids8, 8 * sizeof(int32_t), cudaMemcpyHostToDevice, st_), "m8 ids");
       ck(cudaMemcpyAsync(d_pos0_, &pos_, sizeof(int32_t), cudaMemcpyHostToDevice, st_), "m8 pos0");
@@ -4913,7 +4914,7 @@ void EngineQwen4::profile_verify_m8(int iters) {
   int32_t* hn_qx_dst = hc_is_q8_ ? d_Hn_qx_ : nullptr;
   float* hn_xsc_dst = hc_is_q8_ ? d_Hn_xsc_ : nullptr;
   const int T = 8;
-  const bool sparse_now = (pos_ + T > 2051);
+  const bool sparse_now = q4_qsa_is_sparse(pos_ + T - 1);
   const int max_groups_cap = sparse_now ? std::min((max_ctx_ + 3) / 4, (((pos_ + T) / 4 + 4095) / 4096) * 4096) : 0;
 
   cudaGraph_t graph = nullptr;
