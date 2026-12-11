@@ -65,7 +65,7 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tupl
 
 import numpy as np
 
-from ._native import PrefillInterrupted, YasakaniError
+from ._native import PrefillContextOverflow, PrefillInterrupted, YasakaniError
 from .engine import CONTEXT_MARGIN, MS_ROWS, GenResult, MsInfo, Sampling, ms_accept, stop_pair
 from .runtime import EOS_IDS
 
@@ -1600,6 +1600,9 @@ class Scheduler:
                 logits = np.array(self.engine.prefill_logits(st.prompt, reset=bool(st.reset), **cancel_kwargs), copy=True)
         except PrefillInterrupted:
             return self._cancel_logits(t)
+        except (PrefillContextOverflow, ValueError) as ex:
+            self._release_excl(owner, logits=True)
+            return self._send(t, ("error", ex))
         with self._cond:
             cancelled = t.cancelled or self._stop or getattr(owner, "_cancelled", False)
             if not cancelled:
@@ -1634,6 +1637,9 @@ class Scheduler:
                 logits = np.array(self.engine.step_logits(int(st.token_id), **cancel_kwargs), copy=True)
         except PrefillInterrupted:
             return self._cancel_logits(t)
+        except PrefillContextOverflow as ex:
+            self._release_excl(owner, logits=True)
+            return self._send(t, ("error", ex))
         except YasakaniError:
             raise
         except Exception as ex:                              # noqa: BLE001

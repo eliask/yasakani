@@ -1253,6 +1253,47 @@ class SchedTests(unittest.TestCase):
                     self.assertEqual(drain(s.submit(following), timeout=5).ids, expected)
                     self.assertIsNone(s.error)
 
+    def test_logits_context_overflow_leaves_scheduler_available(self):
+        s = self.sched(2)
+        following = Stage([21, 22], 8, None, GREEDY)
+        expected = self.single(following.prompt, following.max_new, GREEDY, stops=None).ids
+        for operation in ("reset", "append", "step"):
+            with self.subTest(operation=operation):
+                with ScheduledEngine(s) as request:
+                    if operation != "reset":
+                        request.prefill_logits([11] * self.MAX_CTX)
+                    with self.assertRaisesRegex(YasakaniError, "^prefill: context overflow$"):
+                        if operation == "step":
+                            request.step_logits(12)
+                        else:
+                            reset = operation == "reset"
+                            request.prefill_logits([12] * (self.MAX_CTX + 1 if reset else 1), reset=reset)
+                self.assertIsNone(s._excl)
+                self.assertEqual(s.status()["state"], "ok")
+                self.assertEqual(drain(s.submit(following), timeout=5).ids, expected)
+
+    def test_older_library_serves_requests_without_cancel_preparation(self):
+        stub = support.Stub("legacy_cancel")
+        with support.open_engine(Path(self.tmp.name), stub, name="legacy", max_ctx=self.MAX_CTX) as engine:
+            self.assertNotIn("yskn_prepare_cancel", engine.lib.fn)
+            prefill = mock.Mock(wraps=engine._f["yskn_prefill"])
+            with mock.patch.dict(engine._f, {"yskn_prefill": prefill}):
+                with self.assertRaises(PrefillInterrupted):
+                    engine.prefill_logits([11], cancel_requested=lambda: True)
+                prefill.assert_not_called()
+            scheduler = Scheduler(engine, 2, drafter=False)
+            try:
+                with ScheduledEngine(scheduler) as request:
+                    with self.assertRaisesRegex(YasakaniError, "^prefill: context overflow$"):
+                        request.prefill_logits([11] * (self.MAX_CTX + 1))
+                    request.prefill_logits([11, 12])
+                    request.step_logits(13)
+                    request.end_logits()
+                    self.assertEqual(len(request.generate([21, 22], 8, stop_ids=None).ids), 8)
+                self.assertEqual(scheduler.status()["state"], "ok")
+            finally:
+                scheduler.close()
+
     def test_arrival_before_native_entry(self):
         s = self.sched(2)
         a = Stage([11, 12], 20, None, GREEDY)

@@ -33,6 +33,8 @@ def stub_path(variant: str = "", no_ms: bool = False) -> Path:
         d = Path(tempfile.mkdtemp(prefix="yskn_stub_"))
         out = d / "libyskn.so"
         flags = (["-DSTUB_WIDE"] if variant == "wide" else []) + (["-DSTUB_NO_MS"] if no_ms else [])
+        if variant == "legacy_cancel":
+            flags.append("-DSTUB_LEGACY_CANCEL")
         subprocess.run([cc, "-shared", "-fPIC", "-O1", "-pthread"] + flags + [str(HERE / "stub" / "yskn_stub.c"), "-o", str(out)],
                        check=True)
         _BUILD[key] = out

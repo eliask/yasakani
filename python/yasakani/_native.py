@@ -22,10 +22,15 @@ class YasakaniError(RuntimeError):
 
 
 PREFILL_INTERRUPTED = -2  # YSKN_PREFILL_INTERRUPTED in yskn_abi.h
+PREFILL_CONTEXT_OVERFLOW = -3  # YSKN_PREFILL_CONTEXT_OVERFLOW in yskn_abi.h
 
 
 class PrefillInterrupted(YasakaniError):
     """Native prefill was interrupted and reset before publishing a prediction."""
+
+
+class PrefillContextOverflow(YasakaniError):
+    """Native prefill rejected rows beyond the remaining context."""
 
 
 # name -> (argument types, result type).  Pointers are passed as plain integers (numpy ``arr.ctypes.data``).
@@ -39,7 +44,6 @@ SIGNATURES: Dict[str, Tuple[list, object]] = {
     "yskn_position": ([P], I),
     "yskn_nll": ([P, P, I, P], I),
     "yskn_last_error": ([], C.c_char_p),
-    "yskn_prepare_cancel": ([P], I),
     "yskn_cancel": ([P], I),
     "yskn_set_opt": ([P, I, I], I),
     "yskn_load_bdraft": ([P, C.c_char_p], I),
@@ -195,6 +199,11 @@ class NativeLib:
             self.fn[name] = f
         if missing:
             raise YasakaniError("the engine library is missing exports: " + ", ".join(missing))
+        # Older libraries can serve requests without the pre-entry cancellation guarantee.
+        f = getattr(self.dll, "yskn_prepare_cancel", None)
+        if f is not None:
+            f.argtypes, f.restype = [P], I
+            self.fn["yskn_prepare_cancel"] = f
         # Optional so text-only users can keep using older engine libraries.
         f = getattr(self.dll, "yskn_open_tp", None)
         if f is not None:

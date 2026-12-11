@@ -15,7 +15,9 @@ from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ._native import PREFILL_INTERRUPTED, NativeLib, PrefillInterrupted, YasakaniError
+from ._native import (
+    PREFILL_CONTEXT_OVERFLOW, PREFILL_INTERRUPTED, NativeLib, PrefillContextOverflow, PrefillInterrupted, YasakaniError,
+)
 from .runtime import (DEFAULT_SPEC, EOS_IDS, N_STATS, STAT_INDEX, STATE_FIELDS, VOCAB_SIZE, ModelPack, RuntimeProfile, spec_array)
 
 # engine option keys (yskn_set_opt)
@@ -321,7 +323,10 @@ class Engine:
     # ---- plumbing --------------------------------------------------------------------------------------------------------------
     def _check(self, rc: int) -> None:
         if rc != 0:
-            error = PrefillInterrupted if rc == PREFILL_INTERRUPTED else YasakaniError
+            error = {
+                PREFILL_INTERRUPTED: PrefillInterrupted,
+                PREFILL_CONTEXT_OVERFLOW: PrefillContextOverflow,
+            }.get(rc, YasakaniError)
             raise error(self.lib.last_error() or "engine call failed (code %d)" % rc)
 
     def close(self) -> None:
@@ -368,10 +373,15 @@ class Engine:
 
     def _prepare_cancel(self, cancel_requested: Optional[Callable[[], bool]]) -> None:
         with self._cancel_lock:
-            self._check(self._f["yskn_prepare_cancel"](self._e))
+            prepare = self._f.get("yskn_prepare_cancel")
+            if prepare is not None:
+                self._check(prepare(self._e))
             self._cancelled = False
             # A request cancelled while Python was preparing the call still owns this signal.
             if cancel_requested is not None and cancel_requested():
+                if prepare is None:
+                    self.reset()
+                    raise PrefillInterrupted("request cancelled before native entry")
                 self.cancel()
 
     # ---- sampling --------------------------------------------------------------------------------------------------------------
@@ -988,7 +998,13 @@ class Engine:
             if reset:
                 self._check(self._f["yskn_reset"](self._e))
             self._prepare_cancel(cancel_requested)
-            self._check(self._f["yskn_prefill"](self._e, a.ctypes.data, int(a.size), C.byref(first)))
+            rc = self._f["yskn_prefill"](self._e, a.ctypes.data, int(a.size), C.byref(first))
+            if rc and "yskn_prepare_cancel" not in self._f:
+                # Older binaries report context refusal through their generic error status.
+                message = self.lib.last_error()
+                if message in ("prefill: context overflow", "EngineGemma4::prefill: bad length or context overflow"):
+                    raise PrefillContextOverflow(message)
+            self._check(rc)
             self._check(self._f["yskn_logits"](self._e, out.ctypes.data))
         return out[:vocab]
 

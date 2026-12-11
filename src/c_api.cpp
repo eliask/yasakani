@@ -82,7 +82,19 @@ extern "C" yskn_engine* yskn_open_tp(const char* path, int max_ctx, const int32_
 }
 extern "C" void yskn_close(yskn_engine* e) { if (e) { try { on_gpu(e); } catch (const std::exception&) {} delete e->q; delete e->g4; delete e; } }
 extern "C" int yskn_reset(yskn_engine* e) { YSKN_TRY(ms_gate(e); if (e->q) e->q->reset(); else if (e->g4) e->g4->reset(); else throw std::runtime_error("reset: unsupported engine")) }
-extern "C" int yskn_prefill(yskn_engine* e, const int32_t* ids, int n, int32_t* first) { YSKN_TRY(begin_cancelable_call(e); ms_gate(e); if (e->q) *first = e->q->prefill(ids, n); else if (e->g4) *first = e->g4->prefill(ids, n); else throw std::runtime_error("prefill: unsupported engine")) }
+extern "C" int yskn_prefill(yskn_engine* e, const int32_t* ids, int n, int32_t* first) {
+  YSKN_TRY(
+    begin_cancelable_call(e);
+    ms_gate(e);
+    if (!e->q && !e->g4) throw std::runtime_error("prefill: unsupported engine");
+    const int room = e->q ? e->q->max_ctx() - e->q->position() : e->g4->max_ctx() - e->g4->position();
+    if (n > room) {
+      g_err = "prefill: context overflow";
+      return YSKN_PREFILL_CONTEXT_OVERFLOW;
+    }
+    *first = e->q ? e->q->prefill(ids, n) : e->g4->prefill(ids, n);
+  )
+}
 extern "C" int yskn_decode(yskn_engine* e, int32_t* out, int steps) { YSKN_TRY(ms_gate(e); if (e->q) e->q->decode(out, steps); else if (e->g4) e->g4->decode(out, steps); else throw std::runtime_error("decode: unsupported engine")) }
 extern "C" int yskn_nll(yskn_engine* e, const int32_t* ids, int n, float* out) { YSKN_TRY(ms_gate(e); if (e->q) e->q->nll(ids, n, out); else if (e->g4) e->g4->nll(ids, n, out); else throw std::runtime_error("nll: unsupported engine")) }
 extern "C" int yskn_logits(yskn_engine* e, float* out) { YSKN_TRY(ms_gate(e); if (e->q) e->q->logits(out); else if (e->g4) e->g4->logits(out); else throw std::runtime_error("logits: unsupported engine")) }

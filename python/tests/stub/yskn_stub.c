@@ -238,7 +238,9 @@ EXPORT int yskn_set_suppress(yskn_engine *e, const int32_t *ids, int n) {
 EXPORT int stub_suppress_count(yskn_engine *e) { return e->suppress_n; }
 EXPORT const char *yskn_last_error(void) { return g_err; }
 EXPORT int yskn_cancel(yskn_engine *e) { atomic_store(&e->cancel, 1); return 0; }
+#ifndef STUB_LEGACY_CANCEL
 EXPORT int yskn_prepare_cancel(yskn_engine *e) { atomic_store(&e->cancel, 0); e->cancel_prepared = 1; return 0; }
+#endif
 static void begin_cancelable_call(yskn_engine *e) {
     if (!e->cancel_prepared) atomic_store(&e->cancel, 0);
     e->cancel_prepared = 0;
@@ -262,7 +264,15 @@ EXPORT int yskn_load_bdraft(yskn_engine *e, const char *path) {
 }
 EXPORT int yskn_prefill(yskn_engine *e, const int32_t *ids, int n, int32_t *first) {   /* as the engine: from the current position */
     (void)ids; begin_cancelable_call(e); ms_gate(e); e->live_ok = 0;
-    if (n < 1 || e->pos + n > e->max_ctx) { set_err("prefill: context overflow"); return 1; }
+    if (n > e->max_ctx - e->pos) {
+        set_err("prefill: context overflow");
+#ifdef STUB_LEGACY_CANCEL
+        return 1;
+#else
+        return -3;
+#endif
+    }
+    if (n < 1) { set_err("prefill: context overflow"); return 1; }
     if (atomic_load(&e->cancel)) return interrupt_prefill(e);
     e->pos += n; *first = 1000; g_prefill_calls++; if (n > g_prefill_max) g_prefill_max = n; return 0;
 }

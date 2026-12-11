@@ -22,6 +22,8 @@ typedef struct yskn_engine yskn_engine;
 
 /* The prefill stopped before publishing a prediction and its carrier was reset. */
 enum { YSKN_PREFILL_INTERRUPTED = -2 };
+/* The requested rows do not fit in the remaining context. */
+enum { YSKN_PREFILL_CONTEXT_OVERFLOW = -3 };
  
 YSKN_API yskn_engine* yskn_open(const char* yskn_path, int max_ctx, int device, int flags);
 YSKN_API yskn_engine* yskn_open_tp(const char* yskn_path, int max_ctx, const int32_t* devices, int n_devices, int flags);
