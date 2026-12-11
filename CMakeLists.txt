@@ -354,6 +354,13 @@ if(YSKN_WITH_QWEN4)
     target_link_libraries(yskn_qwen4 PRIVATE CUDA::cudart)
   endif()
 
+  add_executable(test_q4_lnord_reference EXCLUDE_FROM_ALL src/qwen4/tests/test_q4_lnord_reference.cpp)
+  if(NOT YSKN_HIP)
+    add_executable(test_q4_lnord_differential EXCLUDE_FROM_ALL src/qwen4/tests/test_q4_lnord_differential.cpp)
+    target_link_libraries(test_q4_lnord_differential PRIVATE q4_core)
+    target_compile_definitions(test_q4_lnord_differential PRIVATE NOMINMAX)
+  endif()
+
   if(YSKN_QWEN4_CLI)
     add_executable(qwen4_cli src/qwen4/qwen4_cli.cpp $<TARGET_OBJECTS:q4_core>)
     target_compile_definitions(qwen4_cli PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS ${_YSKN_Q4_SIM_DEFS})
