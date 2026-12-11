@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // YASAKANI Qwen4-35B-A3B v5-PDL High-Occupancy Linear (Blackwell FP4 / __dp4a Q8 / BF16) + 1.3 TB/s PDL MoE9
 #include "q4_kernels.cuh"
+#include "q4_dense_turbo.cuh"
 // ---- Self-contained V100 (sm_70) + AMD ROCm HIP (gfx1100/gfx1201) portability macros ----
 #ifndef Q4_IS_HIP
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(YSKN_HIP)
@@ -3028,12 +3029,13 @@ __global__ void __launch_bounds__(32, 12) k_shared_swiglu_q8(
   if constexpr (UsePDL) lb_pdl_trigger();
 }
 
+template <bool HasGate>
 __global__ void k_shared_gate_add_pre(const float* __restrict__ sh_g, const float* __restrict__ sh_out,
                                       float* __restrict__ moe_out, int H) {
   const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
   const int t = blockIdx.y;
   if (c4 >= (H >> 2)) return;
-  const float g = sh_g[t];
+  const float g = HasGate ? sh_g[t] : 1.0f;
   const float4 sv = reinterpret_cast<const float4*>(sh_out + size_t(t) * H)[c4];
   float4* dst = reinterpret_cast<float4*>(moe_out + size_t(t) * H) + c4;
   float4 mv = *dst;
@@ -9064,10 +9066,39 @@ void launch_q4_shared_swiglu_q8(const float* gu, int32_t* qx_out, float* xsc_out
   }
 }
 
+cudaError_t launch_q4_shared_expert_q8(
+    const Q4Weight& gu_w, const Q4Weight& down_w, const float* x,
+    float* gu, float* act, int32_t* qx, float* xsc, float* out,
+    int T, bool contiguous_gu, cudaStream_t s) {
+  const Q4Q8WeightView gu_view{static_cast<const int8_t*>(gu_w.data),
+                              static_cast<const __half*>(gu_w.scale), gu_w.rows, gu_w.cols};
+  const Q4Q8WeightView down_view{static_cast<const int8_t*>(down_w.data),
+                                static_cast<const __half*>(down_w.scale), down_w.rows, down_w.cols};
+  const bool pdl = lb_pdl_enabled(8);
+  cudaError_t err = q4_dense_quant_q8(x, qx, xsc, T, gu_w.cols, pdl, s);
+  if (err != cudaSuccess) return err;
+  err = q4_dense_gemv_q8_shared(gu_view, qx, xsc, gu, T, pdl, s);
+  if (err != cudaSuccess) return err;
+  if (act) {
+    launch_q4_shared_swiglu(gu, act, nullptr, T, down_w.cols, contiguous_gu, s);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+    err = q4_dense_quant_q8(act, qx, xsc, T, down_w.cols, pdl, s);
+  } else {
+    launch_q4_shared_swiglu_q8(gu, qx, xsc, T, down_w.cols, contiguous_gu, s);
+    err = cudaGetLastError();
+  }
+  if (err != cudaSuccess) return err;
+  return q4_dense_gemv_q8_shared(down_view, qx, xsc, out, T, pdl, s);
+}
+
 void launch_q4_shared_gate_add(const float* x, const float* sh_gate_w, const float* sh_g_pre_opt,
                                const float* sh_out, float* moe_out, int T, int H, cudaStream_t s) {
+  const dim3 grid(((H >> 2) + 255) / 256, T);
   if (sh_g_pre_opt) {
-    k_shared_gate_add_pre<<<dim3(((H >> 2) + 255) / 256, T), 256, 0, s>>>(sh_g_pre_opt, sh_out, moe_out, H);
+    k_shared_gate_add_pre<true><<<grid, 256, 0, s>>>(sh_g_pre_opt, sh_out, moe_out, H);
+  } else if (!sh_gate_w) {
+    k_shared_gate_add_pre<false><<<grid, 256, 0, s>>>(nullptr, sh_out, moe_out, H);
   } else {
     k_shared_gate_add<<<T, 256, 0, s>>>(x, sh_gate_w, sh_out, moe_out, H);
   }

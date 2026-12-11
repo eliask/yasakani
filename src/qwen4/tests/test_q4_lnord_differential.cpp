@@ -160,28 +160,19 @@ struct RouterCapture {
 
 RouterCapture capture_router(const Fixture& f, const Q4Weight& w, const float* shared_gate,
                              int batch, const Stream& stream) {
-  constexpr int slices = 4;
-  Device<float> logits(slices * batch * experts), weight(batch * top_k), gate(batch);
+  Device<float> logits(batch * experts), weight(batch * top_k), gate(batch);
   Device<uint32_t> ids(batch * top_k);
   Workspace ws(batch);
   RouterCapture result;
   const bool grouped = batch != 1;
   for (int t = 0; t < tokens; t += batch) {
-    poison(logits.ptr, (grouped ? slices : 1) * batch * experts, stream.value);
+    poison(logits.ptr, batch * experts, stream.value);
     launch_q4_moe_router_route(w, f.dx.ptr + t * hidden, shared_gate, logits.ptr,
-        ids.ptr, weight.ptr, gate.ptr, batch, experts, top_k, hidden, stream.value,
+        ids.ptr, weight.ptr, gate.ptr, batch, experts, top_k, hidden, stream.value, /*exact_short_rows=*/true,
         f.sx.ptr, ws.d_qx_in, ws.d_alpha_in, grouped ? ws.d_gcount : nullptr,
         grouped ? ws.d_gexp : nullptr, grouped ? ws.d_goff : nullptr, grouped ? ws.d_gpairs : nullptr);
     stream.finish("router");
-    auto row_logits = download(logits.ptr, (grouped ? slices : 1) * batch * experts);
-    // Match the CUDA route consumer's left fold of the four split-K planes.
-    for (int i = 0; i < batch * experts; ++i) {
-      float v = row_logits[i];
-      if (grouped) {
-        for (int k = 1; k < slices; ++k) v = add(v, row_logits[k * batch * experts + i]);
-      }
-      result.logits.push_back(v);
-    }
+    append(result.logits, logits.ptr, batch * experts);
     append(result.ids, ids.ptr, batch * top_k);
     append(result.weight, weight.ptr, batch * top_k);
     append(result.gate, gate.ptr, batch);
@@ -456,23 +447,20 @@ Q8Capture capture_q8(const Fixture& f, const Q8Matrix& gu, const Q8Matrix& down,
   Q8Capture result;
   for (int t = 0; t < tokens; t += batch) {
     const float* x = f.dx.ptr + t * hidden;
-    cuda_check(q4_dense_quant_q8(x, qx.ptr, sc.ptr, batch, hidden, false, stream.value), "quantize shared input");
     if (batch == 1) {
-      cuda_check(q4_dense_gemv_q8(gu.view, qx.ptr, sc.ptr, gu_out.ptr, batch, false, stream.value), "Q8 shared GU");
+      cuda_check(q4_dense_quant_q8(x, qx.ptr, sc.ptr, 1, hidden, false, stream.value), "quantize shared input");
+      cuda_check(q4_dense_gemv_q8(gu.view, qx.ptr, sc.ptr, gu_out.ptr, 1, false, stream.value), "Q8 shared GU");
+      launch_q4_shared_swiglu_q8(gu_out.ptr, qx.ptr, sc.ptr, 1, inner, true, stream.value);
+      cuda_check(q4_dense_gemv_q8(down.view, qx.ptr, sc.ptr, sh_out.ptr, 1, false, stream.value), "Q8 shared down");
     } else {
-      launch_q4_linear_tc_m8(gu.weight, x, nullptr, qx.ptr, sc.ptr, gu_out.ptr, batch, stream.value, false);
+      cuda_check(launch_q4_shared_expert_q8(gu.weight, down.weight, x, gu_out.ptr, nullptr,
+                                            qx.ptr, sc.ptr, sh_out.ptr, batch, true, stream.value),
+                 "short Q8 shared expert");
     }
-    launch_q4_shared_swiglu_q8(gu_out.ptr, qx.ptr, sc.ptr, batch, inner, true, stream.value);
-    stream.finish("Q8 shared GU and SwiGLU");
+    stream.finish("Q8 shared expert");
     append(result.gu, gu_out.ptr, batch * gu_width);
     append(result.activation, qx.ptr, batch * inner / 4);
     append(result.activation_scale, sc.ptr, batch * inner / 32);
-    if (batch == 1) {
-      cuda_check(q4_dense_gemv_q8(down.view, qx.ptr, sc.ptr, sh_out.ptr, batch, false, stream.value), "Q8 shared down");
-    } else {
-      launch_q4_linear_tc_m8(down.weight, nullptr, nullptr, qx.ptr, sc.ptr, sh_out.ptr, batch, stream.value, false);
-    }
-    stream.finish("Q8 shared down");
     append(result.down, sh_out.ptr, batch * hidden);
   }
   return result;
