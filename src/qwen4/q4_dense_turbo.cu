@@ -91,8 +91,8 @@ cudaError_t Q4DenseTurboWorkspace::allocate(int max_tokens) {
   if ((e = alloc(&d_lno_alpha,     static_cast<size_t>(max_T) * 16 * sizeof(float))) != cudaSuccess) goto fail;
   if ((e = alloc(&d_y_tmp,         static_cast<size_t>(max_T) * 2048 * sizeof(float))) != cudaSuccess) goto fail;
   if ((e = alloc(&d_y_part2,       5ull * static_cast<size_t>(max_T) * 2048 * sizeof(float))) != cudaSuccess) goto fail;
-  if ((e = alloc(&d_lm_val,        1024 * sizeof(float))) != cudaSuccess) goto fail;
-  if ((e = alloc(&d_lm_idx,        1024 * sizeof(int32_t))) != cudaSuccess) goto fail;
+  if ((e = alloc(&d_lm_val,        std::min(max_T, 8) * 1024 * sizeof(float))) != cudaSuccess) goto fail;
+  if ((e = alloc(&d_lm_idx,        std::min(max_T, 8) * 1024 * sizeof(int32_t))) != cudaSuccess) goto fail;
 
   if ((e = cudaMemset(d_bar, 0, static_cast<size_t>(kBarSlots) * kBarStride * sizeof(uint32_t))) != cudaSuccess) goto fail;
   if ((e = cudaMemset(d_ss_slots, 0, 16 * sizeof(float))) != cudaSuccess) goto fail;
@@ -1205,10 +1205,10 @@ k_dt_gemv_nvfp4_mt(
   if constexpr (UsePDL) dt_pdl_trigger();
 }
 
-// ---- Q8_32 M=1: 100%-Coalesced 16-Sector LDG.128, 6-CTA/SM 1-Wave (REG<=80!), Zero-Tail-Sync RPW2+RPW1, 0-ULP! ----
+// Use the decode CTA geometry for each token, including the four-warp output tail.
 template <bool UseRPW2, bool UsePDL>
 __global__ void __launch_bounds__(128, 6)
-k_dt_gemv_q8_m1(
+k_dt_gemv_q8(
     const int8_t* __restrict__ Wq, const __half* __restrict__ Ws,
     const int32_t* qx, const float* xsc,
     float* __restrict__ Y, int N, int K) {
@@ -1224,6 +1224,10 @@ k_dt_gemv_q8_m1(
   const int r_cnt  = base_r + (bid < rem_r ? 1 : 0);
 
   const int blks   = K >> 5;
+  const size_t t   = blockIdx.y;
+  qx += t * (K >> 2);
+  xsc += t * blks;
+  Y += t * N;
   const int4* W_i4 = reinterpret_cast<const int4*>(Wq);
   const int4* X_i4 = reinterpret_cast<const int4*>(qx);
 
@@ -1932,6 +1936,7 @@ __global__ void __launch_bounds__(128, 8) k_dt_gemv_q8_m1_k512_hip(
 }
 #endif
 
+#if defined(YSKN_HIP)
 // ---- Q8_32 M=2..8 INT8 Tensor Core (mma.m16n8k32, L2::evict_first, 4-SHFL transpose, uint2 scale prefetch!) ----
 //   - KW == 1: 1 warp/CTA = 16 rows/CTA (16 CTAs/SM = 512 thr/SM, zero SMEM -> gdn.qkvz 768 CTAs, qsa.qkv 576 CTAs!)
 //   - KW == 4: 4 warps/CTA Split-K=4 on 16 rows/CTA (6 CTAs/SM = 768 thr/SM -> gdn.out/qsa.o/sh!)
@@ -2189,6 +2194,8 @@ k_dt_gemv_q8_tc_m8(
 #endif
 }
 
+#endif
+
 // ---- Q8_32 Native FP16 WMMA Prefill GEMM for V100 (sm_70) & AMD RDNA 3/4 (M >= 16, LDS = 7.5 KiB) ----
 //   Tile: BM=64 (4 warps x 16 output rows), BN=32 (2 WMMA N-tiles x 16 tokens), BK=32 (1 Q8_32 block), LD=40 halfs.
 //   Strictly guarded under #if !Q4_HAS_SM80 -> 0 bytes generated on sm_86/89/120a & YSKN_HIP_RDNA4!
@@ -2302,6 +2309,7 @@ k_dt_gemm_q8_wmma_prefill(
 #endif
 }
 
+#if defined(YSKN_HIP)
 // ---- Q8_32 M=2..8 Fallback (non-multiple-of-64 K): 8x Weight Reuse, L1-Cached X ----
 template <int T_MAX, bool UsePDL>
 __global__ void __launch_bounds__(128, 6)
@@ -2353,6 +2361,7 @@ k_dt_gemv_q8_mt(
   }
   if constexpr (UsePDL) dt_pdl_trigger();
 }
+#endif
 
 // ---- LNORD Dense GEMV (K=6 / K=8, M=1 & M=2..8 single m16n8k32 tile!) ----
 // KW = 8 warps/CTA for K=4096 (1 group/warp -> 2x occupancy + 2x shorter serial loop!)
@@ -3018,6 +3027,7 @@ k_dt_gemv_lnord_tp(
 //               1-Kernel In-Register Fused [2048,4096] GEMV + HC_combine_norm!
 // ============================================================================
 
+#if defined(YSKN_HIP)
 // Zero-barrier fallback for GPUs with fewer SMs where 64-CTA spin-barrier cannot safely co-reside.
 // Grid: dim3(T), Block: 128 (4 warps = 4 streams, 64 cols/lane = 2048 cols/stream).
 __global__ void __launch_bounds__(128)
@@ -3070,74 +3080,6 @@ k_dt_hc_combine_norm_nobar(
   }
 }
 
-template <bool UsePDL>
-__global__ void __launch_bounds__(128, 8)
-k_dt_hc_combine_norm_64(
-    float* __restrict__ H, const float* __restrict__ y, const float* __restrict__ inj4,
-    const float* __restrict__ next_w1p,
-    float* __restrict__ Hn_next, __half* __restrict__ Hn_h_next,
-    int32_t* __restrict__ Hn_qx_next, float* __restrict__ Hn_xsc_next,
-    uint32_t* __restrict__ bar_cnt, uint32_t* __restrict__ bar_gen,
-    float* __restrict__ ss_slots, float eps, int T) {
-  __shared__ uint32_t s_gen;
-  const int blk  = static_cast<int>(blockIdx.x);
-  const int s    = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-  const int c    = blk * 32 + lane;
-
-  const float wv = next_w1p ? __ldg(next_w1p + s * 2048 + c) : 1.0f;
-  if constexpr (UsePDL) dt_pdl_wait();
-
-  for (int t = 0; t < T; ++t) {
-    if (next_w1p) {
-      if (threadIdx.x == 0) s_gen = dt_ld_acq_u32(bar_gen);
-      __syncthreads();
-    }
-    const uint32_t gen = next_w1p ? s_gen : 0u;
-    const int cur_slot = static_cast<int>(gen & 3u);
-    const int clr_slot = static_cast<int>((gen + 2u) & 3u);
-    if (next_w1p && blk == 0 && threadIdx.x < 4) ss_slots[clr_slot * 4 + threadIdx.x] = 0.0f;
-
-    const size_t h_off = (static_cast<size_t>(t) * 4 + s) * 2048 + c;
-    const float h_old = dt_ldca_f32(H + h_off);
-    const float yv    = dt_ldca_f32(y + static_cast<size_t>(t) * 2048 + c);
-    const float alpha = dt_ldca_f32(inj4 + static_cast<size_t>(t) * 4 + s);
-    const float hv    = fmaf(alpha, yv, h_old);
-    H[h_off] = hv;
-
-    if (next_w1p) {
-      const float ss_w = dt_warp_sum(hv * hv);
-      if (lane == 0) atomicAdd(&ss_slots[cur_slot * 4 + s], ss_w);
-      dt_gpu_barrier(bar_cnt, bar_gen, gen, 64);
-
-      const float tot = dt_ldcg_f32(&ss_slots[cur_slot * 4 + s]);
-      const float r = rsqrtf(tot * (1.0f / 2048.0f) + eps);
-      const float hn = hv * r * wv;
-      Hn_next[h_off] = hn;
-      if (Hn_h_next) Hn_h_next[h_off] = __float2half_rn(hn);
-      if (Hn_qx_next && Hn_xsc_next) {
-        const float am = dt_warp_max(fabsf(hn));
-        const float sc = am * (1.0f / 127.0f);
-        const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-        const int qi = max(-127, min(127, __float2int_rn(hn * inv)));
-        const uint32_t q0 = static_cast<uint32_t>(qi) & 0xFFu;
-        const uint32_t q1 = __shfl_down_sync(0xffffffffu, q0, 1);
-        const uint32_t q2 = __shfl_down_sync(0xffffffffu, q0, 2);
-        const uint32_t q3 = __shfl_down_sync(0xffffffffu, q0, 3);
-        const size_t qbase = (static_cast<size_t>(t) * 4 + s) * 512 + blk * 8;
-        if ((lane & 3) == 0) {
-          Hn_qx_next[qbase + (lane >> 2)] =
-              static_cast<int32_t>(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
-        }
-        if (lane == 0) Hn_xsc_next[(static_cast<size_t>(t) * 4 + s) * 64 + blk] = sc;
-      }
-    }
-  }
-  if constexpr (UsePDL) dt_pdl_trigger();
-}
-
-// ---- 1-Kernel In-Register Fused LNORD (K=6/8) [2048, 4096] GEMV + HC_combine_norm ----
-// Grid = 128 CTAs (100% resident!), Block = 256 (8 K-warps = 1 group/warp -> 2x faster!)
 template <int K_BITS, bool UsePDL>
 __global__ void __launch_bounds__(256, 3)
 k_dt_out_hc_lnord_m1(
@@ -3299,6 +3241,7 @@ k_dt_out_hc_lnord_m1(
     if constexpr (UsePDL) dt_pdl_trigger();
   }
 }
+#endif
 
 // ============================================================================
 // COMPONENT 2: Ultra-Fused HC_pre (NVFP4 / Q8_32 / MXFP8)
@@ -5422,6 +5365,9 @@ k_dt_lm_argmax_stage2(
   const int tid  = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
+  const size_t t = blockIdx.y;
+  vals += t * n_ctas;
+  idxs += t * n_ctas;
 
   if constexpr (UsePDL) dt_pdl_wait();
 
@@ -5448,8 +5394,8 @@ k_dt_lm_argmax_stage2(
       if (dt_better(s_v[w], s_i[w], fv, fi)) { fv = s_v[w]; fi = s_i[w]; }
     }
     if (fi == 0x7fffffff) fi = 0;
-    *out_token = fi;
-    if (out_logit_opt) *out_logit_opt = fv;
+    out_token[t] = fi;
+    if (out_logit_opt) out_logit_opt[t] = fv;
   }
   if constexpr (UsePDL) dt_pdl_trigger();
 }
@@ -5581,7 +5527,7 @@ k_dt_lm_head_nvfp4_1020(
   if constexpr (UsePDL) dt_pdl_trigger();
 }
 
-// ---- 3B: 1020-CTA 100%-Coalesced 16-Sector Q8_32 LM Head [V, 2048] + Fused Argmax (M=1, 0-ULP!) ----
+// ---- 3B: Q8_32 LM Head [V, 2048] + Fused Argmax, one decode grid per token ----
 template <bool WriteLogits, bool UsePDL>
 __global__ void __launch_bounds__(128, 6)
 k_dt_lm_head_q8_1020(
@@ -5602,6 +5548,10 @@ k_dt_lm_head_q8_1020(
   const int rem_r  = V % gdim;
   const int r0     = bid * base_r + min(bid, rem_r);
   const int r_end  = r0 + base_r + (bid < rem_r ? 1 : 0);
+
+  const size_t t = blockIdx.y;
+  X_f32 += t * 2048;
+  if constexpr (WriteLogits) logits_opt += t * V;
 
   const int4* W_i4 = reinterpret_cast<const int4*>(Wq);
 
@@ -5693,8 +5643,8 @@ k_dt_lm_head_q8_1020(
     for (int w = 1; w < 4; ++w) {
       if (dt_better(s_bv[w], s_bi[w], fv, fi)) { fv = s_bv[w]; fi = s_bi[w]; }
     }
-    cta_val[bid] = fv;
-    cta_idx[bid] = fi;
+    cta_val[t * gdim + bid] = fv;
+    cta_idx[t * gdim + bid] = fi;
   }
 }
 
@@ -7162,8 +7112,9 @@ cudaError_t q4_dense_gemv_q8(
   const int sms = dt_sm_count();
   const int ctas = (w.N <= 2048 && (w.N & 3) == 0) ? (w.N >> 2)
                  : ((w.N > 4096) ? (sms * 6) : (sms * 3));
-  if (T == 1) {
+  if (T < 1) return cudaErrorInvalidValue;
 #if defined(YSKN_HIP_RDNA4)
+  if (T == 1) {
     if (w.K == 2048) {
       const int hip_ctas = (w.N >= 2048) ? 256 : std::max(1, (w.N + 7) >> 3);
       k_dt_gemv_q8_m1_k2048_hip<<<dim3(hip_ctas), dim3(128), 0, stream>>>(
@@ -7181,32 +7132,37 @@ cudaError_t q4_dense_gemv_q8(
           w.wq, w.ws, qx, xsc, y_out, w.N);
       return cudaGetLastError();
     }
+  }
 #endif
+  if (T <= 8) {
+#if defined(YSKN_HIP)
+    if (T > 1) {
+      if ((w.K & 63) == 0 && w.K >= 64) {
+        const int ntiles = (w.N + 15) / 16;
+        if (w.N <= 4096 && (w.K & 255) == 0) {
+          return use_pdl
+              ? dt_launch(k_dt_gemv_q8_tc_m8<4, true>,  dim3(ntiles), dim3(128), 0, true,  stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K, T)
+              : dt_launch(k_dt_gemv_q8_tc_m8<4, false>, dim3(ntiles), dim3(128), 0, false, stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K, T);
+        }
+        return use_pdl
+            ? dt_launch(k_dt_gemv_q8_tc_m8<1, true>,  dim3(ntiles), dim3(32), 0, true,  stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K, T)
+            : dt_launch(k_dt_gemv_q8_tc_m8<1, false>, dim3(ntiles), dim3(32), 0, false, stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K, T);
+      }
+      return use_pdl
+          ? dt_launch(k_dt_gemv_q8_mt<8, true>,  dim3(ctas), dim3(128), 0, true,  stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K, T)
+          : dt_launch(k_dt_gemv_q8_mt<8, false>, dim3(ctas), dim3(128), 0, false, stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K, T);
+    }
+#endif
+    const dim3 grid(ctas, T);
     const bool rpw2 = (w.N / ctas) >= 8;
     if (rpw2) {
       return use_pdl
-          ? dt_launch(k_dt_gemv_q8_m1<true, true>,  dim3(ctas), dim3(128), 0, true,  stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K)
-          : dt_launch(k_dt_gemv_q8_m1<true, false>, dim3(ctas), dim3(128), 0, false, stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K);
+          ? dt_launch(k_dt_gemv_q8<true, true>,  grid, dim3(128), 0, true,  stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K)
+          : dt_launch(k_dt_gemv_q8<true, false>, grid, dim3(128), 0, false, stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K);
     }
     return use_pdl
-        ? dt_launch(k_dt_gemv_q8_m1<false, true>,  dim3(ctas), dim3(128), 0, true,  stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K)
-        : dt_launch(k_dt_gemv_q8_m1<false, false>, dim3(ctas), dim3(128), 0, false, stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K);
-  }
-  if (T <= 8) {
-    if (T >= 2 && (w.K & 63) == 0 && w.K >= 64) {
-      const int ntiles = (w.N + 15) / 16;
-      if (w.N <= 4096 && (w.K & 255) == 0) {
-        return use_pdl
-            ? dt_launch(k_dt_gemv_q8_tc_m8<4, true>,  dim3(ntiles), dim3(128), 0, true,  stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K, T)
-            : dt_launch(k_dt_gemv_q8_tc_m8<4, false>, dim3(ntiles), dim3(128), 0, false, stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K, T);
-      }
-      return use_pdl
-          ? dt_launch(k_dt_gemv_q8_tc_m8<1, true>,  dim3(ntiles), dim3(32), 0, true,  stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K, T)
-          : dt_launch(k_dt_gemv_q8_tc_m8<1, false>, dim3(ntiles), dim3(32), 0, false, stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K, T);
-    }
-    return use_pdl
-        ? dt_launch(k_dt_gemv_q8_mt<8, true>,  dim3(ctas), dim3(128), 0, true,  stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K, T)
-        : dt_launch(k_dt_gemv_q8_mt<8, false>, dim3(ctas), dim3(128), 0, false, stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K, T);
+        ? dt_launch(k_dt_gemv_q8<false, true>,  grid, dim3(128), 0, true,  stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K)
+        : dt_launch(k_dt_gemv_q8<false, false>, grid, dim3(128), 0, false, stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K);
   }
   if (T >= 16 && (w.K & 31) == 0 && q4_runtime_use_wmma(k_dt_gemm_q8_wmma_prefill)) {
     const dim3 grid((w.N + 63) / 64, (T + 31) / 32);
@@ -7350,35 +7306,7 @@ cudaError_t q4_dense_gemv_lnord(
   return q4_dense_gemv_lnord_ext(w, ws.d_lno_qx, ws.d_lno_alpha, y_out, T, use_pdl, stream);
 }
 
-cudaError_t q4_hc_combine_norm_turbo(
-    Q4DenseTurboWorkspace& ws, const float* y, const Q4HcCombineNormDesc& hc,
-    int T, bool use_pdl, cudaStream_t stream) {
-#if Q4_IS_HIP
-  (void)ws;
-  (void)use_pdl;
-  k_dt_hc_combine_norm_nobar<<<dim3(T), dim3(128), 0, stream>>>(
-      hc.H, y, hc.inj4, hc.next_w1p, hc.Hn_next, hc.Hn_h_next, hc.Hn_qx_next, hc.Hn_xsc_next, hc.eps);
-  return cudaGetLastError();
-#else
-  const void* fn = use_pdl
-      ? reinterpret_cast<const void*>(k_dt_hc_combine_norm_64<true>)
-      : reinterpret_cast<const void*>(k_dt_hc_combine_norm_64<false>);
-  if (!dt_can_coreside(fn, 128, 64, 4)) {
-    k_dt_hc_combine_norm_nobar<<<dim3(T), dim3(128), 0, stream>>>(
-        hc.H, y, hc.inj4, hc.next_w1p, hc.Hn_next, hc.Hn_h_next, hc.Hn_qx_next, hc.Hn_xsc_next, hc.eps);
-    return cudaGetLastError();
-  }
-  uint32_t* bar = ws.d_bar + 0 * Q4DenseTurboWorkspace::kBarStride;
-  return use_pdl
-      ? dt_launch(k_dt_hc_combine_norm_64<true>,  dim3(64), dim3(128), 0, true,  stream,
-                  hc.H, y, hc.inj4, hc.next_w1p, hc.Hn_next, hc.Hn_h_next, hc.Hn_qx_next, hc.Hn_xsc_next,
-                  bar, bar + 1, ws.d_ss_slots, hc.eps, T)
-      : dt_launch(k_dt_hc_combine_norm_64<false>, dim3(64), dim3(128), 0, false, stream,
-                  hc.H, y, hc.inj4, hc.next_w1p, hc.Hn_next, hc.Hn_h_next, hc.Hn_qx_next, hc.Hn_xsc_next,
-                  bar, bar + 1, ws.d_ss_slots, hc.eps, T);
-#endif
-}
-
+#if defined(YSKN_HIP)
 cudaError_t q4_dense_out_hc_lnord(
     Q4DenseTurboWorkspace& ws, const Q4LnordDenseWeightView& w,
     const float* x_f32, const Q4HcCombineNormDesc& hc,
@@ -7417,8 +7345,11 @@ cudaError_t q4_dense_out_hc_lnord(
   }
   cudaError_t e = q4_dense_gemv_lnord(ws, w, x_f32, ws.d_y_tmp, T, /*pre_rotated=*/true, use_pdl, stream);
   if (e != cudaSuccess) return e;
-  return q4_hc_combine_norm_turbo(ws, ws.d_y_tmp, hc, T, use_pdl, stream);
+  k_dt_hc_combine_norm_nobar<<<dim3(T), dim3(128), 0, stream>>>(
+      hc.H, ws.d_y_tmp, hc.inj4, hc.next_w1p, hc.Hn_next, hc.Hn_h_next, hc.Hn_qx_next, hc.Hn_xsc_next, hc.eps);
+  return cudaGetLastError();
 }
+#endif
 
 // ---- Component 2 Launchers: HC_pre (NVFP4 / Q8_32 / MXFP8) ----
 
@@ -7498,6 +7429,7 @@ cudaError_t q4_hc_pre_nvfp4(
   }
 }
 
+#if defined(YSKN_HIP)
 cudaError_t q4_hc_pre_q8(
     Q4DenseTurboWorkspace& ws,
     const Q4Q8WeightView& w_down, const uint16_t* w_inj_bf16,
@@ -7600,6 +7532,7 @@ cudaError_t q4_hc_pre_q8(
 #endif
   }
 }
+#endif
 
 cudaError_t q4_hc_pre_mxfp8(
     Q4DenseTurboWorkspace& ws,
@@ -7681,23 +7614,24 @@ cudaError_t q4_lm_head_argmax_q8(
     Q4DenseTurboWorkspace& ws,
     const Q4Q8WeightView& w, const float* x_f32,
     int32_t* out_token, float* out_logit_opt, float* logits_opt,
-    bool use_pdl, cudaStream_t stream) {
-  if (w.K != 2048) return cudaErrorInvalidValue;
+    bool use_pdl, cudaStream_t stream, int T) {
+  if (w.K != 2048 || T < 1 || T > std::min(ws.max_T, 8)) return cudaErrorInvalidValue;
   const int ctas = std::min(1024, dt_sm_count() * 6);
+  const dim3 grid(ctas, T);
   cudaError_t e = cudaSuccess;
   if (logits_opt) {
     e = use_pdl
-        ? dt_launch(k_dt_lm_head_q8_1020<true, true>,  dim3(ctas), dim3(128), 0, true,  stream, w.wq, w.ws, x_f32, logits_opt, ws.d_lm_val, ws.d_lm_idx, w.N)
-        : dt_launch(k_dt_lm_head_q8_1020<true, false>, dim3(ctas), dim3(128), 0, false, stream, w.wq, w.ws, x_f32, logits_opt, ws.d_lm_val, ws.d_lm_idx, w.N);
+        ? dt_launch(k_dt_lm_head_q8_1020<true, true>,  grid, dim3(128), 0, true,  stream, w.wq, w.ws, x_f32, logits_opt, ws.d_lm_val, ws.d_lm_idx, w.N)
+        : dt_launch(k_dt_lm_head_q8_1020<true, false>, grid, dim3(128), 0, false, stream, w.wq, w.ws, x_f32, logits_opt, ws.d_lm_val, ws.d_lm_idx, w.N);
   } else {
     e = use_pdl
-        ? dt_launch(k_dt_lm_head_q8_1020<false, true>,  dim3(ctas), dim3(128), 0, true,  stream, w.wq, w.ws, x_f32, nullptr, ws.d_lm_val, ws.d_lm_idx, w.N)
-        : dt_launch(k_dt_lm_head_q8_1020<false, false>, dim3(ctas), dim3(128), 0, false, stream, w.wq, w.ws, x_f32, nullptr, ws.d_lm_val, ws.d_lm_idx, w.N);
+        ? dt_launch(k_dt_lm_head_q8_1020<false, true>,  grid, dim3(128), 0, true,  stream, w.wq, w.ws, x_f32, nullptr, ws.d_lm_val, ws.d_lm_idx, w.N)
+        : dt_launch(k_dt_lm_head_q8_1020<false, false>, grid, dim3(128), 0, false, stream, w.wq, w.ws, x_f32, nullptr, ws.d_lm_val, ws.d_lm_idx, w.N);
   }
   if (e != cudaSuccess) return e;
   return use_pdl
-      ? dt_launch(k_dt_lm_argmax_stage2<true>,  dim3(1), dim3(256), 0, true,  stream, ws.d_lm_val, ws.d_lm_idx, ctas, out_token, out_logit_opt)
-      : dt_launch(k_dt_lm_argmax_stage2<false>, dim3(1), dim3(256), 0, false, stream, ws.d_lm_val, ws.d_lm_idx, ctas, out_token, out_logit_opt);
+      ? dt_launch(k_dt_lm_argmax_stage2<true>,  dim3(1, T), dim3(256), 0, true,  stream, ws.d_lm_val, ws.d_lm_idx, ctas, out_token, out_logit_opt)
+      : dt_launch(k_dt_lm_argmax_stage2<false>, dim3(1, T), dim3(256), 0, false, stream, ws.d_lm_val, ws.d_lm_idx, ctas, out_token, out_logit_opt);
 }
 
 #if defined(YSKN_HIP_RDNA4)

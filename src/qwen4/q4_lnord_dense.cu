@@ -574,17 +574,17 @@ __global__ void __launch_bounds__(512, 2) k_lnord_rot_out_hc_combine_norm(
   const int lane  = tid & 31;                       // 0..31
   const size_t base4 = (size_t(t) * 4 + s) * 512;
 
-  // Prefetch static sg_out (u32) & next_w1p (float4) + L2-coherent H (float4) & inj4 BEFORE PDL wait!
+  // The sign vector and normalization weights are independent of the previous kernel.
   const uint32_t sg4 = __ldg(reinterpret_cast<const uint32_t*>(sg_out) + tid);
   const float4 sgv   = lnod_unpack_sg4(sg4);
   float4* h4         = reinterpret_cast<float4*>(H) + base4;
-  float4 hv          = UsePDL ? lnod_ldcg_f4(h4 + tid) : lnod_ldca_f4(h4 + tid);
-  const float alpha  = UsePDL ? lnod_ldcg_f32(inj4 + size_t(t) * 4 + s) : lnod_ldca_f32(inj4 + size_t(t) * 4 + s);
   const float4 wv    = next_w1p ? __ldg(reinterpret_cast<const float4*>(next_w1p + size_t(s) * 2048) + tid)
                                 : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
   if constexpr (UsePDL) lnod_pdl_wait();
 
+  float4 hv = UsePDL ? lnod_ldcg_f4(h4 + tid) : lnod_ldca_f4(h4 + tid);
+  const float alpha = UsePDL ? lnod_ldcg_f32(inj4 + size_t(t) * 4 + s) : lnod_ldca_f32(inj4 + size_t(t) * 4 + s);
   const float4 y_in = lnod_ldca_f4(reinterpret_cast<const float4*>(y_rot + size_t(t) * 2048) + tid);
   const float4 v    = lnod_fwht512_4w(y_in, s_fwht[g], w, lane);
 

@@ -1725,6 +1725,10 @@ class EngineQwen4 {
 
   void run_linear(const Q4Weight& w, const float* x, const __half* x_h, float* y, int T, bool use_pdl,
                   bool lnord_pre_rotated = false, bool q8_prepped = false, bool verify_mode = false);
+  void run_q8_gemv(const Q4Weight& w, const float* x, float* y, int T, bool use_pdl, bool prepped);
+  void run_dense_linear(const Q4Weight& w, const float* x, const __half* x_h, float* y, int T, bool use_pdl,
+                        bool lnord_pre_rotated = false, bool q8_prepped = false, bool verify_mode = false);
+  void run_verify_head(int T);
   void run_hc_pre(const Q4Weight& down, const Q4Weight* inj_opt, const Q4Weight& up,
                   const float* Hn, const __half* Hn_h, const int32_t* Hn_qx, const float* Hn_xsc,
                   float* x_out, __half* x_h_out, float* inj_out, int T, bool use_pdl,
