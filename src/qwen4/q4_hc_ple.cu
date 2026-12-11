@@ -133,15 +133,14 @@ __global__ void __launch_bounds__(512, 2) k_hc_combine_norm_f4(
   const int lane = tid & 31;
   const size_t base4 = (size_t(t) * hc + s) * 512;
 
-  // Prefetch H, inj4 (coherent L2 via ldcg!), and static next_w1p BEFORE PDL wait!
   float4* h4 = reinterpret_cast<float4*>(H) + base4;
-  float4 hv = UsePDL ? q4_ldcg_f4(h4 + tid) : h4[tid];
-  const float alpha = UsePDL ? q4_ldcg_f32(inj4 + size_t(t) * hc + s) : inj4[size_t(t) * hc + s];
   const float4 wv = Hn_next ? __ldg(reinterpret_cast<const float4*>(next_w1p + size_t(s) * 2048) + tid)
                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
   if constexpr (UsePDL) q4_pdl_wait();
 
+  float4 hv = UsePDL ? q4_ldcg_f4(h4 + tid) : h4[tid];
+  const float alpha = UsePDL ? q4_ldcg_f32(inj4 + size_t(t) * hc + s) : inj4[size_t(t) * hc + s];
   float4 yv = q4_ldca_f4(reinterpret_cast<const float4*>(y + size_t(t) * 2048) + tid);
   if constexpr (HasPart1) {
     const float4 yv1 = q4_ldca_f4(reinterpret_cast<const float4*>(y_part1 + size_t(t) * 2048) + tid);
@@ -259,14 +258,13 @@ __global__ void __launch_bounds__(512, 2) k_hc_combine_norm_f4_q8(
   const int slane = lane & 7;   // 0..7 (8 lanes * 4 floats = 32 floats = 1 Q8_32 block!)
   const size_t base4 = (size_t(t) * hc + s) * 512;
 
-  // Prefetch H, inj4 (coherent L2 via ldcg!), and static next_w1p BEFORE PDL wait!
   float4* h4 = reinterpret_cast<float4*>(H) + base4;
-  float4 hv = UsePDL ? q4_ldcg_f4(h4 + tid) : h4[tid];
-  const float alpha = UsePDL ? q4_ldcg_f32(inj4 + size_t(t) * hc + s) : inj4[size_t(t) * hc + s];
   const float4 wv = __ldg(reinterpret_cast<const float4*>(next_w1p + size_t(s) * 2048) + tid);
 
   if constexpr (UsePDL) q4_pdl_wait();
 
+  float4 hv = UsePDL ? q4_ldcg_f4(h4 + tid) : h4[tid];
+  const float alpha = UsePDL ? q4_ldcg_f32(inj4 + size_t(t) * hc + s) : inj4[size_t(t) * hc + s];
   float4 yv = q4_ldca_f4(reinterpret_cast<const float4*>(y + size_t(t) * 2048) + tid);
   if constexpr (HasPart1) {
     const float4 yv1 = q4_ldca_f4(reinterpret_cast<const float4*>(y_part1 + size_t(t) * 2048) + tid);
@@ -790,13 +788,15 @@ __global__ void __launch_bounds__(64, 12) k_hc_up_mix_mean_q8_pdl(
   const int row0 = stream * 2048 + c0;
   const int row1 = stream * 2048 + c1;
 
-  // Prefetch BOTH cols' streaming weights via 100%-coalesced 4-sector LDG.128 + scales + Hn BEFORE PDL wait!
+  // Prefetch the weights and scales while the previous kernel runs.
   const int4* wp0 = reinterpret_cast<const int4*>(Wq + size_t(row0) * 256);
   const int4* wp1 = reinterpret_cast<const int4*>(Wq + size_t(row1) * 256);
   const int4 w0A = hc_ldl2ef_i4(wp0 + sub), w0B = hc_ldl2ef_i4(wp0 + 8 + sub);
   const int4 w1A = hc_ldl2ef_i4(wp1 + sub), w1B = hc_ldl2ef_i4(wp1 + 8 + sub);
   const float ws0 = __half2float(__ldg(Ws + size_t(row0) * 8 + sub));
   const float ws1 = __half2float(__ldg(Ws + size_t(row1) * 8 + sub));
+  if constexpr (UsePDL) q4_pdl_wait();
+
   const float hn0 = (sub == 0)
                         ? (UsePDL ? q4_ldcg_f32(Hn + (size_t(t) * 4 + stream) * 2048 + c0)
                                   : Hn[(size_t(t) * 4 + stream) * 2048 + c0])
@@ -805,8 +805,6 @@ __global__ void __launch_bounds__(64, 12) k_hc_up_mix_mean_q8_pdl(
                         ? (UsePDL ? q4_ldcg_f32(Hn + (size_t(t) * 4 + stream) * 2048 + c1)
                                   : Hn[(size_t(t) * 4 + stream) * 2048 + c1])
                         : 0.0f;
-
-  if constexpr (UsePDL) q4_pdl_wait();
 
   // 1-Pass 100%-busy 64-thread float4 SMEM quant of lo256 (0 idle threads, 0 branch!)
   {
