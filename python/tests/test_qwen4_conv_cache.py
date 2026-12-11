@@ -432,11 +432,14 @@ class TestQwen4ConvCache(unittest.TestCase):
         eng, cache = self._cached_engine(mock)
         with eng:
             eng.read_prompt(A)
-            eng.read_prompt(B)
+            eng.read_prompt(A[:2] + B[2:])
+            self.assertIn(tuple(A), cache.saved_tokens())
             mock.fail_restore_code = qnat.STATUS_ERR_CUDA
-            nxt, cached = eng.read_prompt(A + [1])
-            self.assertEqual((nxt, cached), (_alone(A + [1]), 0))
-            self.assertEqual(eng.fed_ids, tuple(A + [1]))
+            prompt = A + [1]
+            self.assertEqual(eng.read_prompt(prompt), (_alone(prompt), 0))
+            self.assertEqual(eng.fed_ids, tuple(prompt))
+            self.assertEqual(eng.position(), len(prompt))
+            self.assertEqual(cache.stats["restore_errors"], 1)
 
     def test_off_without_the_library_entries(self):
         mock = StateMockDll(support_state=False, support_truncate=False)
