@@ -177,7 +177,10 @@ void launch_q4_ple_commit_all(float* conv_state, const float* gvn_8, const int32
 
 // ---- Gated DeltaNet (`q4_gdn.cu` + WY Chunk-64 TF32 Prefill) ----
 struct Q4GdnChunkHandle;
-Q4GdnChunkHandle* q4_gdn_chunk_create(int max_chunks = 8);
+// Create with a stream from cudaStreamCreate* and its context current. Launch
+// captured work on that stream, then drain it and release graphs before destroy.
+Q4GdnChunkHandle* q4_gdn_chunk_create(int max_chunks, cudaStream_t stream);
+Q4GdnChunkHandle* q4_gdn_chunk_try_create_fallback(cudaStream_t stream);
 void q4_gdn_chunk_destroy(Q4GdnChunkHandle* h);
 void launch_q4_gdn_conv_l2_ab(
     const float* qkvz, const float* ab, const float* conv_w, float* conv_state,
@@ -197,7 +200,7 @@ void launch_q4_gdn_prefill_chunk64(
     const float* qkvz, const float* ab, const float* conv_w, float* conv_state,
     const float* A_log, const float* dt_bias,
     float* q_buf, float* k_buf, float* v_buf, float* z_buf, float* beta_buf, float* g_buf,
-    float* S_state, float* core_out, int T, Q4GdnChunkHandle* wy_handle, cudaStream_t s);
+    float* S_state, float* core_out, int T, const Q4GdnChunkHandle& wy);
 void launch_q4_gdn_norm_gate(
     const float* core, const float* qkvz_12288, const float* raw_norm_w,
     float* out4096, __half* out4096_h, int T, float eps, cudaStream_t s);

@@ -141,7 +141,7 @@ __device__ __forceinline__ uint8_t q4_f32_to_e4m3_u8(float x) {
 
 // Host-side runtime SM80+ capability check (false on HIP, forced V100/AMD sim, YSKN_VOLTA_PATH=1, CC<8, or PTX<80)
 template <typename KernelFn>
-inline bool q4_runtime_has_sm80(KernelFn probe_fn) {
+inline bool q4_probe_sm80(KernelFn probe_fn) {
 #if defined(YSKN_HIP_RDNA4) && !defined(YSKN_FORCE_AMD_SIM_PATH)
   (void)probe_fn;
   return true;   // RDNA 4: the tensor-core kernels run on gfx12 WMMA (src/hip/qwen4/q4_hip.h)
@@ -149,29 +149,25 @@ inline bool q4_runtime_has_sm80(KernelFn probe_fn) {
   (void)probe_fn;
   return false;
 #else
-  static int s_cached = -1;
-  if (s_cached < 0) {
-    const char* ve = std::getenv("YSKN_VOLTA_PATH");
-    if (ve && ve[0] && ve[0] != '0') {
-      s_cached = 0;
-    } else {
-      int dev = 0, major = 0;
-      bool ok = (cudaGetDevice(&dev) == cudaSuccess &&
-                 cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                 major >= 8);
-      if (ok) {
-        cudaFuncAttributes fa{};
-        if (cudaFuncGetAttributes(&fa, probe_fn) == cudaSuccess) {
-          if (fa.ptxVersion > 0 && fa.ptxVersion < 80) ok = false;
-        } else {
-          (void)cudaGetLastError();
-        }
-      }
-      s_cached = ok ? 1 : 0;
-    }
+  const char* ve = std::getenv("YSKN_VOLTA_PATH");
+  if (ve && ve[0] && ve[0] != '0') return false;
+  int dev = 0, major = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      major < 8) return false;
+  cudaFuncAttributes fa{};
+  if (cudaFuncGetAttributes(&fa, probe_fn) == cudaSuccess) {
+    return fa.ptxVersion == 0 || fa.ptxVersion >= 80;
   }
-  return s_cached == 1;
+  (void)cudaGetLastError();
+  return true;
 #endif
+}
+
+template <typename KernelFn>
+inline bool q4_runtime_has_sm80(KernelFn probe_fn) {
+  static const bool supported = q4_probe_sm80(probe_fn);
+  return supported;
 }
 
 // Host-side runtime check for V100 (sm_70) / AMD HIP / virtual-silicon WMMA kernels.

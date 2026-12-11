@@ -2914,12 +2914,8 @@ inline void launch_q4_gdn_conv_prep_fast(
       q_out, k_out, ab, A_log, dt_bias, beta_out, g_out);
 }
 
-inline void launch_q4_gdn_state_chunk64(
-    const float* q, const float* k, const float* v,
-    const float* beta, const float* g,
-    float* S_state, float* core_out,
-    int T, const Q4GdnChunkWorkspace& ws, cudaStream_t s,
-    int force_min_chunk_T = 128, int max_l2_chunks = 8) {
+inline bool q4_gdn_prepare_wy_tf32() {
+  if (!q4_probe_sm80(q4_gdn_detail::k_q4_gdn_wy_stage1)) return false;
 #if defined(YSKN_HIP_RDNA4)
   constexpr size_t s1_smem = q4_gdn_detail::Q4_GDN_S1_SMEM_HIP;
   constexpr size_t s2_smem = q4_gdn_detail::Q4_GDN_S2_SMEM_HIP;
@@ -2927,73 +2923,55 @@ inline void launch_q4_gdn_state_chunk64(
   constexpr size_t s1_smem = q4_gdn_detail::Q4_GDN_S1_SMEM;
   constexpr size_t s2_smem = q4_gdn_detail::Q4_GDN_S2_SMEM;
 #endif
-  const bool can_chunk = (T >= force_min_chunk_T && T >= Q4_GDN_C &&
-                          ws.max_chunks > 0 && ws.wy_w && ws.wy_u && ws.wy_a);
-  if (!can_chunk) {
-    if (T > 0) {
-      q4_gdn_detail::k_q4_gdn_state_reg_tail<<<dim3(Q4_GDN_GV, 4), 128, 0, s>>>(
-          q, k, v, beta, g, S_state, core_out, T);
-    }
-    return;
-  }
-
-  // On sm_80+ (RTX 30/40/50) with >= 85 KiB SMEM (and RDNA 4 with 45 KiB Q4_GDN_S1_SMEM_HIP),
-  // keep the primary WY stage1/stage2 path; on V100 (sm_70), AMD RDNA 3 / multi-arch HIP,
-  // forced sim paths, or tight-SMEM GPUs, dispatch the <= 44 KiB static-LDS FP16-WMMA WY Chunk-64 path!
 #if defined(YSKN_HIP_RDNA4) && !defined(YSKN_FORCE_AMD_SIM_PATH)
-  static bool s_attr_init = false;
-  if (!s_attr_init) {
-    (void)cudaFuncSetAttribute(q4_gdn_detail::k_q4_gdn_wy_stage1,
-                               cudaFuncAttributeMaxDynamicSharedMemorySize,
-                               static_cast<int>(s1_smem));
-    (void)cudaFuncSetAttribute(q4_gdn_detail::k_q4_gdn_wy_stage2,
-                               cudaFuncAttributeMaxDynamicSharedMemorySize,
-                               static_cast<int>(s2_smem));
-    (void)cudaFuncSetAttribute(q4_gdn_detail::k_q4_gdn_wy_stage1_paired_f16_hip,
-                               cudaFuncAttributeMaxDynamicSharedMemorySize,
-                               static_cast<int>(s1_smem));
-    (void)cudaFuncSetAttribute(q4_gdn_detail::k_q4_gdn_wy_stage2_f16_hip,
-                               cudaFuncAttributeMaxDynamicSharedMemorySize,
-                               static_cast<int>(q4_gdn_detail::Q4_GDN_S2_SMEM_F16_HIP));
-    (void)cudaGetLastError();
-    s_attr_init = true;
-  }
-  const bool use_sm80_tf32 = true;
-  const bool use_fast_f16_hip = (T >= 512);
+  (void)cudaFuncSetAttribute(q4_gdn_detail::k_q4_gdn_wy_stage1,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(s1_smem));
+  (void)cudaFuncSetAttribute(q4_gdn_detail::k_q4_gdn_wy_stage2,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(s2_smem));
+  (void)cudaFuncSetAttribute(q4_gdn_detail::k_q4_gdn_wy_stage1_paired_f16_hip,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(s1_smem));
+  (void)cudaFuncSetAttribute(q4_gdn_detail::k_q4_gdn_wy_stage2_f16_hip,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(q4_gdn_detail::Q4_GDN_S2_SMEM_F16_HIP));
+  (void)cudaGetLastError();
+  return true;
 #else
-  bool use_sm80_tf32 = q4_runtime_has_sm80(q4_gdn_detail::k_q4_gdn_wy_stage1);
-  if (use_sm80_tf32) {
-    static int s_attr_ready = -1;
-    if (s_attr_ready < 0) {
-      int occ1 = 0, occ2 = 0;
-      const bool ok1 =
-          (cudaFuncSetAttribute(q4_gdn_detail::k_q4_gdn_wy_stage1,
-                                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                static_cast<int>(s1_smem)) == cudaSuccess) &&
-          (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-               &occ1, q4_gdn_detail::k_q4_gdn_wy_stage1, 256, s1_smem) == cudaSuccess) &&
-          (occ1 >= 1);
-      const bool ok2 =
-          (cudaFuncSetAttribute(q4_gdn_detail::k_q4_gdn_wy_stage2,
-                                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                static_cast<int>(s2_smem)) == cudaSuccess) &&
-          (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-               &occ2, q4_gdn_detail::k_q4_gdn_wy_stage2, 128, s2_smem) == cudaSuccess) &&
-          (occ2 >= 1);
-      if (!ok1 || !ok2) (void)cudaGetLastError();
-      s_attr_ready = (ok1 && ok2) ? 1 : 0;
-    }
-    use_sm80_tf32 = (s_attr_ready == 1);
-  }
+  int occ1 = 0, occ2 = 0;
+  const bool ok1 =
+      (cudaFuncSetAttribute(q4_gdn_detail::k_q4_gdn_wy_stage1,
+                            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(s1_smem)) == cudaSuccess) &&
+      (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+           &occ1, q4_gdn_detail::k_q4_gdn_wy_stage1, 256, s1_smem) == cudaSuccess) &&
+      (occ1 >= 1);
+  const bool ok2 =
+      (cudaFuncSetAttribute(q4_gdn_detail::k_q4_gdn_wy_stage2,
+                            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(s2_smem)) == cudaSuccess) &&
+      (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+           &occ2, q4_gdn_detail::k_q4_gdn_wy_stage2, 128, s2_smem) == cudaSuccess) &&
+      (occ2 >= 1);
+  if (!ok1 || !ok2) (void)cudaGetLastError();
+  return ok1 && ok2;
 #endif
+}
 
-  // Cap super-chunk size to `max_l2_chunks` (default 8 = 512 tokens; 16 = 1024 tokens w/ FP16 wy_w/wy_a on RDNA4)
-  // so wy_w / wy_u / wy_a remain 100% resident in L2/MALL cache even at T=4096+!
-#if defined(YSKN_HIP_RDNA4) && !defined(YSKN_FORCE_AMD_SIM_PATH)
-  const int eff_l2_chunks = use_fast_f16_hip ? max_l2_chunks : std::min(8, max_l2_chunks);
-  const int pass_cap = std::min(ws.max_chunks, std::max(1, eff_l2_chunks));
+inline void launch_q4_gdn_state_chunk64(
+    const float* q, const float* k, const float* v,
+    const float* beta, const float* g,
+    float* S_state, float* core_out,
+    int T, const Q4GdnChunkWorkspace& ws, cudaStream_t s, bool use_sm80_tf32) {
+#if defined(YSKN_HIP_RDNA4)
+  constexpr size_t s1_smem = q4_gdn_detail::Q4_GDN_S1_SMEM_HIP;
+  constexpr size_t s2_smem = q4_gdn_detail::Q4_GDN_S2_SMEM_HIP;
 #else
-  const int pass_cap = std::min(ws.max_chunks, std::max(1, max_l2_chunks));
+  constexpr size_t s1_smem = q4_gdn_detail::Q4_GDN_S1_SMEM;
+  constexpr size_t s2_smem = q4_gdn_detail::Q4_GDN_S2_SMEM;
+#endif
+  // Keep the WY intermediates in cache by processing up to the workspace capacity per pass.
+#if defined(YSKN_HIP_RDNA4) && !defined(YSKN_FORCE_AMD_SIM_PATH)
+  const bool use_fast_f16_hip = (T >= 512);
+  const int pass_cap = use_fast_f16_hip ? ws.max_chunks : std::min(8, ws.max_chunks);
+#else
+  const int pass_cap = ws.max_chunks;
 #endif
   const int total_chunks = T / Q4_GDN_C;
   int done_chunks = 0;
