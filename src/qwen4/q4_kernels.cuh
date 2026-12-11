@@ -105,9 +105,10 @@ void launch_q4_lm_head_tc_m8_argmax(const Q4Weight& w, const float* x, const __h
 void launch_q4_gdn_qkvz_ab(const Q4Weight& qkvz, const Q4Weight& ab_bf16,
                            const float* x, const __half* x_h,
                            float* qkvz_out, float* ab_out, int T, cudaStream_t s);
+// exact_short_rows uses the single-row FP32 dot for CUDA batches of 2 to 8 rows.
 void launch_q4_moe_router_route(const Q4Weight& router_bf16, const float* x, const float* sh_gate_w_opt,
                                 float* rlog_buf, uint32_t* d_eid, float* d_ew8, float* d_sh_g_opt,
-                                int T, int E, int K_top, int H, cudaStream_t s,
+                                int T, int E, int K_top, int H, cudaStream_t s, bool exact_short_rows,
                                 const int8_t* sg_in_opt = nullptr, int8_t* d_qx_out = nullptr,
                                 float* d_al_out = nullptr,
                                 int32_t* d_gcount_opt = nullptr, int32_t* d_gexp_opt = nullptr,
@@ -126,6 +127,12 @@ void launch_q4_shared_swiglu(const float* gu, float* act, __half* act_h_opt,
                              int T, int I, bool contiguous_gu, cudaStream_t s);
 void launch_q4_shared_swiglu_q8(const float* gu, int32_t* qx_out, float* xsc_out,
                                 int T, int I, bool contiguous_gu, cudaStream_t s);
+
+// CUDA Q8 shared expert for T in 1..8. act is null for fused SwiGLU quantization.
+cudaError_t launch_q4_shared_expert_q8(
+    const Q4Weight& gu_w, const Q4Weight& down_w, const float* x,
+    float* gu, float* act, int32_t* qx, float* xsc, float* out,
+    int T, bool contiguous_gu, cudaStream_t s);
 void launch_q4_shared_gate_add(const float* x, const float* sh_gate_w, const float* sh_g_pre_opt,
                                const float* sh_out, float* moe_out, int T, int H, cudaStream_t s);
 void launch_q4_argmax(const float* logits, int V, float* d_tmp_val, int32_t* d_tmp_idx,

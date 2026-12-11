@@ -1994,6 +1994,59 @@ void EngineQwen4::run_out_hc_combine(const Q4Weight& w_out, const float* act_f32
   }
 }
 
+bool EngineQwen4::run_short_q8_shared(const Q4LayerWeights& lw, int T, float* act, cudaStream_t stream) {
+#if !defined(YSKN_HIP)
+  if (T <= 8 && lw.sh_gu.dtype == DT_Q8_32 && lw.sh_down.dtype == DT_Q8_32 &&
+      lw.sh_gu.rows == 1024 && lw.sh_gu.cols == 2048 &&
+      lw.sh_down.rows == 2048 && lw.sh_down.cols == 512) {
+    ck(launch_q4_shared_expert_q8(lw.sh_gu, lw.sh_down, d_x_, d_sh_gu_, act,
+                                  dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_out_,
+                                  T, lw.sh_gu_contiguous, stream), "short Q8 shared expert");
+    return true;
+  }
+#endif
+  return false;
+}
+
+void EngineQwen4::run_overlapped_shared_q8(const Q4LayerWeights& lw, int T, bool use_pdl) {
+  ck(cudaEventRecord(ev_ple_start_, st_), "shared Q8 start");
+  ck(cudaStreamWaitEvent(st_ple_, ev_ple_start_, 0), "shared Q8 wait");
+  if (!run_short_q8_shared(lw, T, nullptr, st_ple_)) {
+    ck(q4_dense_quant_q8(d_x_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, lw.sh_gu.cols, use_pdl, st_ple_), "shared GU quant");
+    auto project = [&](const Q4Weight& w, const float* x, float* out) {
+      if (T == 1) {
+        ck(q4_dense_gemv_q8(as_q8_view(w), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, out, T, use_pdl, st_ple_),
+           "shared Q8 GEMV");
+      } else {
+        launch_q4_linear_tc_m8(w, x, nullptr, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, out, T, st_ple_, false);
+      }
+    };
+    project(lw.sh_gu, d_x_, d_sh_gu_);
+    launch_q4_shared_swiglu_q8(d_sh_gu_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, 512, lw.sh_gu_contiguous, st_ple_);
+    project(lw.sh_down, nullptr, d_sh_out_);
+  }
+  ck(cudaEventRecord(ev_ple_done_, st_ple_), "shared Q8 ready");
+}
+
+void EngineQwen4::run_shared_expert(const Q4LayerWeights& lw, int T, bool use_pdl, bool fused_q8,
+                                   bool q8_prepped, bool verify_mode) {
+  if (run_short_q8_shared(lw, T, fused_q8 ? nullptr : d_sh_act_, st_)) return;
+  run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, T, use_pdl, false, q8_prepped, verify_mode);
+  if (fused_q8) {
+    launch_q4_shared_swiglu_q8(d_sh_gu_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, 512, lw.sh_gu_contiguous, st_);
+    if (T == 1) {
+      ck(q4_dense_gemv_q8(as_q8_view(lw.sh_down), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_out_, T, use_pdl, st_),
+         "shared down Q8 GEMV");
+    } else {
+      launch_q4_linear_tc_m8(lw.sh_down, nullptr, nullptr, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_out_, T, st_, false);
+    }
+  } else {
+    __half* act_h = lw.sh_down.dtype == DT_NVFP4 ? d_sh_act_h_ : nullptr;
+    launch_q4_shared_swiglu(d_sh_gu_, d_sh_act_, act_h, T, 512, lw.sh_gu_contiguous, st_);
+    run_linear(lw.sh_down, d_sh_act_, act_h, d_sh_out_, T, use_pdl);
+  }
+}
+
 void EngineQwen4::run_decoder_layer(
     int lid, const Q4LoopLayerSlot* extra_slot,
     int T, bool verify_m8, bool prefill_qsa, bool sparse_now, int max_groups_cap,
@@ -2552,7 +2605,7 @@ void EngineQwen4::run_decoder_layer(
   const bool pre_rot = (sg_in_opt != nullptr);
   const bool pre_grp = (lw.moe_is_lnord && T >= 2 && T <= ver_cap && lw.moe_router.dtype == DT_BF16);
   launch_q4_moe_router_route(lw.moe_router, d_x_, lw.sh_gate, d_rlog_, d_eid_, d_ew_, d_sh_g_,
-                             T, 256, 8, H_, st_, sg_in_opt,
+                             T, 256, 8, H_, st_, lw.moe_is_lnord, sg_in_opt,
                              pre_rot ? moe_lnord_ws_.d_qx_in : nullptr,
                              pre_rot ? moe_lnord_ws_.d_alpha_in : nullptr,
                              pre_grp ? moe_lnord_ws_.d_gcount : nullptr,
@@ -2574,21 +2627,7 @@ void EngineQwen4::run_decoder_layer(
        lw.sh_gu.dtype == DT_Q8_32 && lw.sh_down.dtype == DT_Q8_32 && lw.sh_gate != nullptr);
   if (overlap_sh_q8) {
     // Overlap p1_max32 Q8_32 shared expert on idle st_ple_ concurrently with W13 + swiglu + W2 (router stays uncontested!).
-    ck(cudaEventRecord(ev_ple_start_, st_), "sh_q8 fork rec");
-    ck(cudaStreamWaitEvent(st_ple_, ev_ple_start_, 0), "sh_q8 fork wait");
-    ck(q4_dense_quant_q8(d_x_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, lw.sh_gu.cols, (pmask & 8) != 0, st_ple_), "sh_gu_quant_q8");
-    if (T == 1) {
-      ck(q4_dense_gemv_q8(as_q8_view(lw.sh_gu), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_gu_, 1, use_pdl_lin, st_ple_), "sh_gu_q8_m1");
-    } else {
-      launch_q4_linear_tc_m8(lw.sh_gu, d_x_, nullptr, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_gu_, T, st_ple_, false);
-    }
-    launch_q4_shared_swiglu_q8(d_sh_gu_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, 512, lw.sh_gu_contiguous, st_ple_);
-    if (T == 1) {
-      ck(q4_dense_gemv_q8(as_q8_view(lw.sh_down), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_out_, 1, use_pdl_lin, st_ple_), "sh_down_q8_m1");
-    } else {
-      launch_q4_linear_tc_m8(lw.sh_down, nullptr, nullptr, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_out_, T, st_ple_, false);
-    }
-    ck(cudaEventRecord(ev_ple_done_, st_ple_), "sh_q8 join rec");
+    run_overlapped_shared_q8(lw, T, (pmask & 8) != 0);
   }
   bool mlp_hc_done = false;
 #if defined(YSKN_HIP_RDNA4)
@@ -2651,13 +2690,7 @@ void EngineQwen4::run_decoder_layer(
         const bool fuse_hip_m1_sh_q8 = false;
 #endif
         if (!overlap_sh_q8 && !fuse_hip_m1_sh_q8) {
-          run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, T, use_pdl_lin, false, mlp_hc_q8_pre, verify_m8);
-          launch_q4_shared_swiglu_q8(d_sh_gu_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, 512, lw.sh_gu_contiguous, st_);
-          if (T == 1) {
-            ck(q4_dense_gemv_q8(as_q8_view(lw.sh_down), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_out_, 1, use_pdl_lin, st_), "sh_down_q8_m1");
-          } else {
-            launch_q4_linear_tc_m8(lw.sh_down, nullptr, nullptr, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_out_, T, st_, false);
-          }
+          run_shared_expert(lw, T, use_pdl_lin, /*fused_q8=*/true, mlp_hc_q8_pre, verify_m8);
         }
         Q4MoeLnordHcDesc mlp_hc{};
         mlp_hc.H            = d_H_;
@@ -2752,7 +2785,7 @@ void EngineQwen4::run_decoder_layer(
             sh_gate_deferred = true;
           } else {
             if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_SHARED, st_);
-            launch_q4_shared_gate_add(d_x_, lw.sh_gate, d_sh_g_, d_sh_out_, d_y_, T, H_, st_);
+            launch_q4_shared_gate_add(d_x_, lw.sh_gate, lw.sh_gate ? d_sh_g_ : nullptr, d_sh_out_, d_y_, T, H_, st_);
             if (pf_prof) g_pf_prof.mark_b(st_);
           }
         } else
@@ -2763,12 +2796,8 @@ void EngineQwen4::run_decoder_layer(
                                      T, 8, pre_rot, moe_lnord_ws_, st_, pre_grp);
           if (pf_prof) g_pf_prof.mark_b(st_);
           if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_SHARED, st_);
-#if defined(YSKN_HIP_RDNA4)
-          run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, T, use_pdl_lin, false, mlp_hc_q8_pre);
-#else
-          run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, T, use_pdl_lin);
-#endif
           if (T >= 16 && lw.sh_down.dtype == DT_Q8_32) {
+            run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, T, use_pdl_lin, false, mlp_hc_q8_pre);
 #if defined(YSKN_HIP_RDNA4)
             if (T >= 512 && q4_fp8_weight_ensure_ready(lw.sh_down, st_)) {
               launch_q4_shared_swiglu_fp8_hip(d_sh_gu_, reinterpret_cast<uint8_t*>(d_q8_qx_tmp_), d_q8_xsc_tmp_,
@@ -2782,9 +2811,7 @@ void EngineQwen4::run_decoder_layer(
               launch_q4_linear_q8_prepped(lw.sh_down, d_q8_qx_tmp_, d_q8_xsc_tmp_, d_sh_out_, T, st_, false);
             }
           } else {
-            launch_q4_shared_swiglu(d_sh_gu_, d_sh_act_, lw.sh_down.dtype == DT_NVFP4 ? d_sh_act_h_ : nullptr,
-                                    T, 512, lw.sh_gu_contiguous, st_);
-            run_linear(lw.sh_down, d_sh_act_, lw.sh_down.dtype == DT_NVFP4 ? d_sh_act_h_ : nullptr, d_sh_out_, T, use_pdl_lin);
+            run_shared_expert(lw, T, use_pdl_lin, /*fused_q8=*/false, mlp_hc_q8_pre);
           }
 #if defined(YSKN_HIP_RDNA4)
           if (next_attn_tiled && lw.sh_gate != nullptr && d_sh_g_ != nullptr) {
@@ -2792,7 +2819,7 @@ void EngineQwen4::run_decoder_layer(
           } else
 #endif
           {
-            launch_q4_shared_gate_add(d_x_, lw.sh_gate, d_sh_g_, d_sh_out_, d_y_, T, H_, st_);
+            launch_q4_shared_gate_add(d_x_, lw.sh_gate, lw.sh_gate ? d_sh_g_ : nullptr, d_sh_out_, d_y_, T, H_, st_);
           }
           if (pf_prof) g_pf_prof.mark_b(st_);
         }
@@ -2807,11 +2834,8 @@ void EngineQwen4::run_decoder_layer(
         fuse_sh_m1 ? &lw.sh_gu : nullptr, fuse_sh_m1 ? &lw.sh_down : nullptr,
         d_moe_act_h_, d_y_, 1, H_, 512, 8, st_);
     if (!fuse_sh_m1) {
-      run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, 1, use_pdl_lin);
-      launch_q4_shared_swiglu(d_sh_gu_, d_sh_act_, lw.sh_down.dtype == DT_NVFP4 ? d_sh_act_h_ : nullptr,
-                              1, 512, lw.sh_gu_contiguous, st_);
-      run_linear(lw.sh_down, d_sh_act_, lw.sh_down.dtype == DT_NVFP4 ? d_sh_act_h_ : nullptr, d_sh_out_, 1, use_pdl_lin);
-      launch_q4_shared_gate_add(d_x_, lw.sh_gate, d_sh_g_, d_sh_out_, d_y_, 1, H_, st_);
+      run_shared_expert(lw, 1, use_pdl_lin, /*fused_q8=*/false);
+      launch_q4_shared_gate_add(d_x_, lw.sh_gate, lw.sh_gate ? d_sh_g_ : nullptr, d_sh_out_, d_y_, 1, H_, st_);
     }
   } else {
     if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_ROUTED, st_);
@@ -2822,11 +2846,8 @@ void EngineQwen4::run_decoder_layer(
         d_y_, T, H_, 512, 8, moe_turbo_ws_, st_, /*tc_planes=*/2, Q4MoeForcePath::AUTO);
     if (pf_prof) g_pf_prof.mark_b(st_);
     if (pf_prof) g_pf_prof.mark_a(PrefillProf::P_MOE_SHARED, st_);
-    run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, T, use_pdl_lin);
-    launch_q4_shared_swiglu(d_sh_gu_, d_sh_act_, lw.sh_down.dtype == DT_NVFP4 ? d_sh_act_h_ : nullptr,
-                            T, 512, lw.sh_gu_contiguous, st_);
-    run_linear(lw.sh_down, d_sh_act_, lw.sh_down.dtype == DT_NVFP4 ? d_sh_act_h_ : nullptr, d_sh_out_, T, use_pdl_lin);
-    launch_q4_shared_gate_add(d_x_, lw.sh_gate, d_sh_g_, d_sh_out_, d_y_, T, H_, st_);
+    run_shared_expert(lw, T, use_pdl_lin, /*fused_q8=*/false);
+    launch_q4_shared_gate_add(d_x_, lw.sh_gate, lw.sh_gate ? d_sh_g_ : nullptr, d_sh_out_, d_y_, T, H_, st_);
     if (pf_prof) g_pf_prof.mark_b(st_);
   }
 
@@ -4646,7 +4667,7 @@ void EngineQwen4::profile_decode(int iters) {
     const int8_t* sg_in_opt = (lw.moe_is_lnord && lw.moe_router.dtype == DT_BF16) ? lw.moe_lnord.sg_in_w13 : nullptr;
     const bool pre_rot = (sg_in_opt != nullptr);
     launch_q4_moe_router_route(lw.moe_router, d_x_, lw.sh_gate, d_rlog_, d_eid_, d_ew_, d_sh_g_,
-                               1, 256, 8, H_, st_, sg_in_opt,
+                               1, 256, 8, H_, st_, lw.moe_is_lnord, sg_in_opt,
                                pre_rot ? moe_lnord_ws_.d_qx_in : nullptr,
                                pre_rot ? moe_lnord_ws_.d_alpha_in : nullptr);
     if (p_gdn) mark_b();
@@ -4656,13 +4677,7 @@ void EngineQwen4::profile_decode(int iters) {
         (!do_steer_ffn && lw.moe_is_lnord && i >= ple_layer_idx_ &&
          lw.sh_gu.dtype == DT_Q8_32 && lw.sh_down.dtype == DT_Q8_32 && lw.sh_gate != nullptr);
     if (overlap_sh_q8) {
-      ck(cudaEventRecord(ev_ple_start_, st_), "prof sh_q8 fork rec");
-      ck(cudaStreamWaitEvent(st_ple_, ev_ple_start_, 0), "prof sh_q8 fork wait");
-      ck(q4_dense_quant_q8(d_x_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, 1, lw.sh_gu.cols, use_pdl_lin, st_ple_), "prof sh_gu_quant_q8");
-      ck(q4_dense_gemv_q8(as_q8_view(lw.sh_gu), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_gu_, 1, use_pdl_lin, st_ple_), "prof sh_gu_q8");
-      launch_q4_shared_swiglu_q8(d_sh_gu_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, 1, 512, lw.sh_gu_contiguous, st_ple_);
-      ck(q4_dense_gemv_q8(as_q8_view(lw.sh_down), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_out_, 1, use_pdl_lin, st_ple_), "prof sh_down_q8");
-      ck(cudaEventRecord(ev_ple_done_, st_ple_), "prof sh_q8 join rec");
+      run_overlapped_shared_q8(lw, 1, use_pdl_lin);
     }
     bool mlp_hc_done = false;
     if (lw.moe_is_lnord) {
@@ -4701,9 +4716,7 @@ void EngineQwen4::profile_decode(int iters) {
         mlp_hc_done = true;
       } else if (!do_steer_ffn && lw.sh_down.dtype == DT_Q8_32 && lw.sh_gate != nullptr) {
         if (!overlap_sh_q8) {
-          run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, 1, use_pdl_lin);
-          launch_q4_shared_swiglu_q8(d_sh_gu_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, 1, 512, lw.sh_gu_contiguous, st_);
-          ck(q4_dense_gemv_q8(as_q8_view(lw.sh_down), dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_out_, 1, use_pdl_lin, st_), "prof sh_down_q8");
+          run_shared_expert(lw, 1, use_pdl_lin, /*fused_q8=*/true);
         }
         Q4MoeLnordHcDesc mlp_hc{};
         mlp_hc.H            = d_H_;
@@ -4723,11 +4736,8 @@ void EngineQwen4::profile_decode(int iters) {
       } else {
         launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, lw.moe_lnord, nullptr, nullptr, d_y_,
                                    1, 8, pre_rot, moe_lnord_ws_, st_);
-        run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, 1, use_pdl_lin);
-        launch_q4_shared_swiglu(d_sh_gu_, d_sh_act_, lw.sh_down.dtype == DT_NVFP4 ? d_sh_act_h_ : nullptr,
-                                1, 512, lw.sh_gu_contiguous, st_);
-        run_linear(lw.sh_down, d_sh_act_, lw.sh_down.dtype == DT_NVFP4 ? d_sh_act_h_ : nullptr, d_sh_out_, 1, use_pdl_lin);
-        launch_q4_shared_gate_add(d_x_, lw.sh_gate, d_sh_g_, d_sh_out_, d_y_, 1, H_, st_);
+        run_shared_expert(lw, 1, use_pdl_lin, /*fused_q8=*/false);
+        launch_q4_shared_gate_add(d_x_, lw.sh_gate, lw.sh_gate ? d_sh_g_ : nullptr, d_sh_out_, d_y_, 1, H_, st_);
       }
     } else {
       const bool fuse_sh = (lw.sh_gu.dtype == DT_NVFP4 && lw.sh_down.dtype == DT_NVFP4);
@@ -4737,11 +4747,8 @@ void EngineQwen4::profile_decode(int iters) {
           fuse_sh ? &lw.sh_gu : nullptr, fuse_sh ? &lw.sh_down : nullptr,
           d_moe_act_h_, d_y_, 1, H_, 512, 8, st_);
       if (!fuse_sh) {
-        run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, 1, use_pdl_lin);
-        launch_q4_shared_swiglu(d_sh_gu_, d_sh_act_, lw.sh_down.dtype == DT_NVFP4 ? d_sh_act_h_ : nullptr,
-                                1, 512, lw.sh_gu_contiguous, st_);
-        run_linear(lw.sh_down, d_sh_act_, lw.sh_down.dtype == DT_NVFP4 ? d_sh_act_h_ : nullptr, d_sh_out_, 1, use_pdl_lin);
-        launch_q4_shared_gate_add(d_x_, lw.sh_gate, d_sh_g_, d_sh_out_, d_y_, 1, H_, st_);
+        run_shared_expert(lw, 1, use_pdl_lin, /*fused_q8=*/false);
+        launch_q4_shared_gate_add(d_x_, lw.sh_gate, lw.sh_gate ? d_sh_g_ : nullptr, d_sh_out_, d_y_, 1, H_, st_);
       }
     }
     if (p_gdn) mark_b();
@@ -5100,7 +5107,7 @@ void EngineQwen4::profile_verify_m8(int iters) {
     const bool pre_rot = (sg_in_opt != nullptr);
     const bool pre_grp = (lw.moe_is_lnord && lw.moe_router.dtype == DT_BF16);
     launch_q4_moe_router_route(lw.moe_router, d_x_, lw.sh_gate, d_rlog_, d_eid_, d_ew_, d_sh_g_,
-                               T, 256, 8, H_, st_, sg_in_opt,
+                               T, 256, 8, H_, st_, lw.moe_is_lnord, sg_in_opt,
                                pre_rot ? moe_lnord_ws_.d_qx_in : nullptr,
                                pre_rot ? moe_lnord_ws_.d_alpha_in : nullptr,
                                pre_grp ? moe_lnord_ws_.d_gcount : nullptr,
@@ -5118,13 +5125,7 @@ void EngineQwen4::profile_verify_m8(int iters) {
         (!do_steer_ffn && lw.moe_is_lnord && i >= ple_layer_idx_ &&
          lw.sh_gu.dtype == DT_Q8_32 && lw.sh_down.dtype == DT_Q8_32 && lw.sh_gate != nullptr);
     if (overlap_sh_q8) {
-      ck(cudaEventRecord(ev_ple_start_, st_), "m8 sh_q8 fork rec");
-      ck(cudaStreamWaitEvent(st_ple_, ev_ple_start_, 0), "m8 sh_q8 fork wait");
-      ck(q4_dense_quant_q8(d_x_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, lw.sh_gu.cols, (pmask & 8) != 0, st_ple_), "m8 sh_gu_quant_q8");
-      launch_q4_linear_tc_m8(lw.sh_gu, d_x_, nullptr, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_gu_, T, st_ple_, false);
-      launch_q4_shared_swiglu_q8(d_sh_gu_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, 512, lw.sh_gu_contiguous, st_ple_);
-      launch_q4_linear_tc_m8(lw.sh_down, nullptr, nullptr, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_out_, T, st_ple_, false);
-      ck(cudaEventRecord(ev_ple_done_, st_ple_), "m8 sh_q8 join rec");
+      run_overlapped_shared_q8(lw, T, (pmask & 8) != 0);
     }
     bool mlp_hc_done = false;
     if (lw.moe_is_lnord) {
@@ -5163,9 +5164,7 @@ void EngineQwen4::profile_verify_m8(int iters) {
         mlp_hc_done = true;
       } else if (!do_steer_ffn && lw.sh_down.dtype == DT_Q8_32 && lw.sh_gate != nullptr) {
         if (!overlap_sh_q8) {
-          run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, T, false);
-          launch_q4_shared_swiglu_q8(d_sh_gu_, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, T, 512, lw.sh_gu_contiguous, st_);
-          launch_q4_linear_tc_m8(lw.sh_down, nullptr, nullptr, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp, d_sh_out_, T, st_, false);
+          run_shared_expert(lw, T, false, /*fused_q8=*/true);
         }
         Q4MoeLnordHcDesc mlp_hc{};
         mlp_hc.H            = d_H_;
@@ -5185,21 +5184,15 @@ void EngineQwen4::profile_verify_m8(int iters) {
       } else {
         launch_q4_moe_lnord_fused9(d_x_, d_eid_, d_ew_, lw.moe_lnord, nullptr, nullptr, d_y_,
                                    T, 8, pre_rot, moe_lnord_ws_, st_, pre_grp);
-        run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, T, false);
-        launch_q4_shared_swiglu(d_sh_gu_, d_sh_act_, lw.sh_down.dtype == DT_NVFP4 ? d_sh_act_h_ : nullptr,
-                                T, 512, lw.sh_gu_contiguous, st_);
-        run_linear(lw.sh_down, d_sh_act_, lw.sh_down.dtype == DT_NVFP4 ? d_sh_act_h_ : nullptr, d_sh_out_, T, false);
-        launch_q4_shared_gate_add(d_x_, lw.sh_gate, d_sh_g_, d_sh_out_, d_y_, T, H_, st_);
+        run_shared_expert(lw, T, false, /*fused_q8=*/false);
+        launch_q4_shared_gate_add(d_x_, lw.sh_gate, lw.sh_gate ? d_sh_g_ : nullptr, d_sh_out_, d_y_, T, H_, st_);
       }
     } else {
       launch_q4_moe_nvfp4_turbo(
           d_x_, d_eid_, d_ew_, lw.w13, lw.w13_sc, lw.w13_outer, lw.w2, lw.w2_sc, lw.w2_outer,
           d_y_, T, H_, 512, 8, moe_turbo_ws_, st_, 2, Q4MoeForcePath::AUTO);
-      run_linear(lw.sh_gu, d_x_, d_x_h_, d_sh_gu_, T, false);
-      launch_q4_shared_swiglu(d_sh_gu_, d_sh_act_, lw.sh_down.dtype == DT_NVFP4 ? d_sh_act_h_ : nullptr,
-                              T, 512, lw.sh_gu_contiguous, st_);
-      run_linear(lw.sh_down, d_sh_act_, lw.sh_down.dtype == DT_NVFP4 ? d_sh_act_h_ : nullptr, d_sh_out_, T, false);
-      launch_q4_shared_gate_add(d_x_, lw.sh_gate, d_sh_g_, d_sh_out_, d_y_, T, H_, st_);
+      run_shared_expert(lw, T, false, /*fused_q8=*/false);
+      launch_q4_shared_gate_add(d_x_, lw.sh_gate, lw.sh_gate ? d_sh_g_ : nullptr, d_sh_out_, d_y_, T, H_, st_);
     }
     if (p_gdn) mark_b();
 
