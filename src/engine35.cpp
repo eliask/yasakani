@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 #include "signs.hpp"
 #include "devmem.hpp"   
 #include "gpu_caps.hpp"
@@ -28,6 +29,52 @@
 #include "prefill_mode.hpp"
 namespace yskn {
 
+namespace {
+void check_cuda(cudaError_t status, const char* operation, const char* api) {
+  if (status != cudaSuccess)
+    throw std::runtime_error(std::string(operation) + ": " + api + " failed (" + cudaGetErrorString(status) + ")");
+}
+
+void create_stream(cudaStream_t& stream) {
+  check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "Engine35", "cudaStreamCreateWithFlags");
+}
+
+void create_event(cudaEvent_t& event) {
+  check_cuda(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "Engine35", "cudaEventCreateWithFlags");
+}
+
+template <typename Body>
+auto capture_graph(cudaStream_t stream, const char* operation, Body body) {
+  cudaGraph_t graph = nullptr;
+  check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), operation, "cudaStreamBeginCapture");
+  try {
+    body();
+  } catch (...) {
+    cudaStreamEndCapture(stream, &graph);
+    if (graph) cudaGraphDestroy(graph);
+    throw;
+  }
+  const auto status = cudaStreamEndCapture(stream, &graph);
+  std::unique_ptr<std::remove_pointer_t<cudaGraph_t>, decltype(&cudaGraphDestroy)> captured(graph, cudaGraphDestroy);
+  check_cuda(status, operation, "cudaStreamEndCapture");
+  cudaGraphExec_t exec = nullptr;
+  check_cuda(cudaGraphInstantiate(&exec, graph, 0), operation, "cudaGraphInstantiate");
+  return std::unique_ptr<std::remove_pointer_t<cudaGraphExec_t>, decltype(&cudaGraphExecDestroy)>(exec, cudaGraphExecDestroy);
+}
+
+template <typename Body>
+auto cache_graph(std::map<int, cudaGraphExec_t>& cache, int key, cudaStream_t stream, const char* operation, Body body) {
+  auto exec = capture_graph(stream, operation, body);
+  auto [it, inserted] = cache.emplace(key, exec.get());
+  if (inserted) exec.release();
+  return it;
+}
+
+void clear_graphs(std::map<int, cudaGraphExec_t>& cache) noexcept {
+  for (auto& entry : cache) cudaGraphExecDestroy(entry.second);
+  cache.clear();
+}
+}
 
 struct Shared35Weights {
   std::mutex mutex;
@@ -383,7 +430,7 @@ uint16_t* Engine35::vec_tp(const std::string& name, size_t full_rows, size_t row
   return d;
 }
 
-Engine35::Engine35(const std::string& path, int max_ctx, int flags) {
+Engine35::Engine35(const std::string& path, int max_ctx, int flags) : Engine35() {
   const std::vector<int> devs = parse_tp_env_devices();
   TpConfig tp{};
   if (devs.size() == 2) {
@@ -400,7 +447,7 @@ Engine35::Engine35(const std::string& path, int max_ctx, int flags) {
   init(path, max_ctx, flags, tp);
 }
 
-Engine35::Engine35(const std::string& path, int max_ctx, int flags, const std::vector<int>& devices) {
+Engine35::Engine35(const std::string& path, int max_ctx, int flags, const std::vector<int>& devices) : Engine35() {
   TpConfig tp{};
   if (devices.size() == 2) {
     tp.tp_size = 2; tp.tp_rank = 0; tp.dev_id = devices[0]; tp.peer_dev_id = devices[1]; tp.same_gpu = (devices[0] == devices[1]);
@@ -411,10 +458,6 @@ Engine35::Engine35(const std::string& path, int max_ctx, int flags, const std::v
   } else {
     throw std::runtime_error("Engine35: devices must contain 1 or 2 CUDA device indices");
   }
-  init(path, max_ctx, flags, tp);
-}
-
-Engine35::Engine35(const std::string& path, int max_ctx, int flags, const TpConfig& tp) {
   init(path, max_ctx, flags, tp);
 }
 
@@ -431,13 +474,14 @@ void Engine35::init(const std::string& path, int max_ctx, int flags, const TpCon
   {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) throw std::runtime_error("Engine35: no CUDA device found");
-    dev_id_ = tp.dev_id >= 0 ? tp.dev_id : 0;
+    const int device = tp.dev_id >= 0 ? tp.dev_id : 0;
     peer_dev_id_ = tp.peer_dev_id;
-    if (dev_id_ < 0 || dev_id_ >= ndev) throw std::runtime_error("Engine35: invalid CUDA device " + std::to_string(dev_id_));
+    if (device >= ndev) throw std::runtime_error("Engine35: invalid CUDA device " + std::to_string(device));
     if (tp_size_ == 2 && (peer_dev_id_ < 0 || peer_dev_id_ >= ndev))
       throw std::runtime_error("Engine35: invalid peer CUDA device " + std::to_string(peer_dev_id_));
-    if (cudaSetDevice(dev_id_) != cudaSuccess)
-      throw std::runtime_error("Engine35: cudaSetDevice(" + std::to_string(dev_id_) + ") failed");
+    if (cudaSetDevice(device) != cudaSuccess)
+      throw std::runtime_error("Engine35: cudaSetDevice(" + std::to_string(device) + ") failed");
+    dev_id_ = device;
   }
   if (tp_size_ == 2 && tp_rank_ == 0 && !tp_same_gpu_ && tp_p2p_opt_) {
     int c01 = 0, c10 = 0;
@@ -458,11 +502,15 @@ void Engine35::init(const std::string& path, int max_ctx, int flags, const TpCon
   }
   if (yarn2_ && max_ctx > 524288) throw std::runtime_error("2x YaRN supports at most 524288 context tokens");
   DevMemScope dm_scope(this);
-  cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking);
-  cudaStreamCreateWithFlags(&st2_, cudaStreamNonBlocking); cudaEventCreateWithFlags(&ev_v_, cudaEventDisableTiming); cudaEventCreateWithFlags(&ev_rp_, cudaEventDisableTiming);
+  create_stream(st_);
+  create_stream(st2_);
+  create_event(ev_v_);
+  create_event(ev_rp_);
   { const char* e = std::getenv("YSKN_Q35_RP_ASYNC"); if (e && e[0]) opt_rp_async_ = std::atoi(e); }
   { const char* e = std::getenv("YSKN_RP_DEFER"); if (e && e[0]) opt_rp_defer_ = std::atoi(e); }
-  cudaStreamCreateWithFlags(&st3_, cudaStreamNonBlocking); cudaEventCreateWithFlags(&ev_g_, cudaEventDisableTiming); cudaEventCreateWithFlags(&ev_pf_, cudaEventDisableTiming);
+  create_stream(st3_);
+  create_event(ev_g_);
+  create_event(ev_pf_);
   { const char* e = std::getenv("YSKN_L2PF2"); if (e && e[0]) l2pf2_mb_ = std::atof(e); }
   { const char* e = std::getenv("YSKN_Q35_LO"); if (e && e[0]) opt_lo_ = std::atoi(e); }
   { const char* e = std::getenv("YSKN_PFA"); if (e && e[0]) pfa_ = std::atoi(e); const char* w = std::getenv("YSKN_PFA_WPC"); if (w && w[0]) pfa_wpc_ = std::atoi(w); }
@@ -891,15 +939,15 @@ void Engine35::init(const std::string& path, int max_ctx, int flags, const TpCon
       bf16_tx_ = dz35<uint16_t>(bf_bytes);
       bf16_rx_ = dz35<uint16_t>(bf_bytes);
     }
-    cudaStreamCreateWithFlags(&st_tp_d2h_, cudaStreamNonBlocking);
-    cudaStreamCreateWithFlags(&st_tp_h2d_, cudaStreamNonBlocking);
-    cudaEventCreateWithFlags(&ev_tp0_, cudaEventDisableTiming);
-    cudaEventCreateWithFlags(&ev_tp1_, cudaEventDisableTiming);
-    cudaEventCreateWithFlags(&ev_ar_done0_, cudaEventDisableTiming);
-    cudaEventCreateWithFlags(&ev_ar_done1_, cudaEventDisableTiming);
+    create_stream(st_tp_d2h_);
+    create_stream(st_tp_h2d_);
+    create_event(ev_tp0_);
+    create_event(ev_tp1_);
+    create_event(ev_ar_done0_);
+    create_event(ev_ar_done1_);
     for (int k = 0; k < kTpChunks; ++k) {
-      cudaEventCreateWithFlags(&ev_tp_d2h_[k], cudaEventDisableTiming);
-      cudaEventCreateWithFlags(&ev_tp_h2d_[k], cudaEventDisableTiming);
+      create_event(ev_tp_d2h_[k]);
+      create_event(ev_tp_h2d_[k]);
     }
     if (tp_head_shard_) {
       tp_val_ = dz35<float>((size_t)HM_ * 4); tp_idx_ = dz35<int>((size_t)HM_ * 4);
@@ -930,14 +978,17 @@ void Engine35::init(const std::string& path, int max_ctx, int flags, const TpCon
         }
       }
       if (!h_ar0_) {
-        cudaMallocHost(&h_ar0_, ar_bytes);
-        cudaMallocHost(&h_ar1_, ar_bytes);
+        check_cuda(cudaMallocHost(&h_ar0_, ar_bytes), "Engine35", "cudaMallocHost");
+        check_cuda(cudaMallocHost(&h_ar1_, ar_bytes), "Engine35", "cudaMallocHost");
       }
-      cudaMallocHost(&h_tp_tmp_, (size_t)256 * 1024);
+      check_cuda(cudaMallocHost(&h_tp_tmp_, (size_t)256 * 1024), "Engine35", "cudaMallocHost");
     }
   }
-  cudaMallocHost(&h_pin_, (size_t)PIN_N * 4); cudaMallocHost(&h_pinf_, (size_t)PINF_N * 4); cudaMallocHost(&h_dec_, (size_t)max_ctx_ * 4);
-  d_wk_ = dz35<uint8_t>(128); cudaMallocHost(&h_wk_, 4 * 128);           
+  check_cuda(cudaMallocHost(&h_pin_, (size_t)PIN_N * 4), "Engine35", "cudaMallocHost");
+  check_cuda(cudaMallocHost(&h_pinf_, (size_t)PINF_N * 4), "Engine35", "cudaMallocHost");
+  check_cuda(cudaMallocHost(&h_dec_, (size_t)max_ctx_ * 4), "Engine35", "cudaMallocHost");
+  d_wk_ = dz35<uint8_t>(128);
+  check_cuda(cudaMallocHost(&h_wk_, 4 * 128), "Engine35", "cudaMallocHost");
   cudaStreamSynchronize(st_);
   const cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) throw std::runtime_error(std::string("Engine35 load: ") + cudaGetErrorString(e));
   size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
@@ -947,7 +998,9 @@ void Engine35::init(const std::string& path, int max_ctx, int flags, const TpCon
     TpConfig pcfg{};
     pcfg.tp_size = 2; pcfg.tp_rank = 1; pcfg.dev_id = peer_dev_id_; pcfg.peer_dev_id = dev_id_;
     pcfg.same_gpu = tp_same_gpu_; pcfg.head_shard = tp_head_shard_;
-    { DevGuard g(peer_dev_id_); peer_.reset(new Engine35(path, max_ctx, flags, pcfg)); }
+    // Own the peer before it acquires anything so failed TP opens use the same drain order as close.
+    peer_.reset(new Engine35());
+    { DevGuard g(peer_dev_id_); peer_->init(path, max_ctx, flags, pcfg); }
     peer_->tp_p2p_ = tp_p2p_;
     if (tp_host_mapped_) {
       cudaError_t g0 = cudaHostGetDevicePointer(&d_h_ar0_, h_ar0_, 0);
@@ -979,21 +1032,15 @@ void Engine35::init(const std::string& path, int max_ctx, int flags, const TpCon
                  lno_bytes_ / 1e9, peer_->lno_bytes_ / 1e9);
   }
 }
-Engine35::~Engine35() {
-  if (peer_) {
-    DevGuard g(peer_->dev_id_);
-    peer_.reset();
-  }
+Engine35::~Engine35() noexcept {
+  if (dev_id_ < 0) return;
   DevGuard self_g(dev_id_);
-  cudaStreamSynchronize(st2_); cudaStreamSynchronize(st_);
-  if (gexec_) cudaGraphExecDestroy(gexec_);
-  if (gexec_alt_) cudaGraphExecDestroy(gexec_alt_);
-  for (auto& kv : pgraph_) cudaGraphExecDestroy(kv.second);
-  for (auto& kv : mtp_.graphs) cudaGraphExecDestroy(kv.second);
-  for (auto& kv : rgraph_) cudaGraphExecDestroy(kv.second);
-  for (auto& kv : ms_graph_) cudaGraphExecDestroy(kv.second);
-  for (auto& kv : ms_dgraph_) cudaGraphExecDestroy(kv.second);
-  for (auto& kv : ms_cgraph_) cudaGraphExecDestroy(kv.second);
+  const cudaStream_t streams[] = {st_, st2_, st3_, nb_st_, st_tp_d2h_, st_tp_h2d_};
+  for (auto stream : streams) if (stream) cudaStreamSynchronize(stream);
+  // The peer drains its own streams before freeing either rank's transfer targets.
+  peer_.reset();
+  clear_pass_graphs();
+  clear_graphs(rgraph_);
   if (msd_h_) cudaFreeHost(msd_h_);
   if (msd_hseed_) cudaFreeHost(msd_hseed_);
   if (ms_hgrp_) cudaFreeHost(ms_hgrp_);
@@ -1006,23 +1053,15 @@ Engine35::~Engine35() {
   if (h_dec_) cudaFreeHost(h_dec_);
   if (h_wk_) cudaFreeHost(h_wk_);
   snap_free();
-  if(nb_st_){cudaStreamSynchronize(nb_st_);cudaStreamDestroy(nb_st_);}
-  for(int i=0;i<2;++i){if(nb_e1_[i])cudaEventDestroy(nb_e1_[i]);if(nb_e2_[i])cudaEventDestroy(nb_e2_[i]);}
-  if (st_tp_d2h_) { cudaStreamSynchronize(st_tp_d2h_); cudaStreamDestroy(st_tp_d2h_); }
-  if (st_tp_h2d_) { cudaStreamSynchronize(st_tp_h2d_); cudaStreamDestroy(st_tp_h2d_); }
-  for (int k = 0; k < kTpChunks; ++k) {
-    if (ev_tp_d2h_[k]) cudaEventDestroy(ev_tp_d2h_[k]);
-    if (ev_tp_h2d_[k]) cudaEventDestroy(ev_tp_h2d_[k]);
-  }
-  if (ev_tp0_) cudaEventDestroy(ev_tp0_);
-  if (ev_tp1_) cudaEventDestroy(ev_tp1_);
-  if (ev_ar_done0_) cudaEventDestroy(ev_ar_done0_);
-  if (ev_ar_done1_) cudaEventDestroy(ev_ar_done1_);
+  const cudaEvent_t events[] = {ev_v_, ev_rp_, ev_g_, ev_pf_, ev_tp0_, ev_tp1_, ev_ar_done0_, ev_ar_done1_};
+  for (auto event : events) if (event) cudaEventDestroy(event);
+  for (auto event : nb_e1_) if (event) cudaEventDestroy(event);
+  for (auto event : nb_e2_) if (event) cudaEventDestroy(event);
+  for (auto event : ev_tp_d2h_) if (event) cudaEventDestroy(event);
+  for (auto event : ev_tp_h2d_) if (event) cudaEventDestroy(event);
   steer_.clear();
-  devmem_release(this);                                                 
-  cudaStreamDestroy(st_);
-  cudaEventDestroy(ev_v_); cudaEventDestroy(ev_rp_); cudaStreamDestroy(st2_);
-  cudaStreamSynchronize(st3_); cudaEventDestroy(ev_g_); cudaEventDestroy(ev_pf_); cudaStreamDestroy(st3_);
+  devmem_release(this);
+  for (auto stream : streams) if (stream) cudaStreamDestroy(stream);
 }
 void Engine35::reset() {
   cancel_.clear();
@@ -1216,16 +1255,18 @@ void Engine35::apply_pm() {
 }
 void Engine35::drop_pass_graphs() {
   rp_launch(); cudaStreamSynchronize(st2_); replay_fence(); cudaStreamSynchronize(st_);
-  for (auto& kv : pgraph_) cudaGraphExecDestroy(kv.second);
-  pgraph_.clear();
+  clear_pass_graphs();
+}
+void Engine35::clear_pass_graphs() noexcept {
+  clear_graphs(pgraph_);
   ms_drop_graphs();
   if (gexec_) { cudaGraphExecDestroy(gexec_); gexec_ = nullptr; }
   if (gexec_alt_) { cudaGraphExecDestroy(gexec_alt_); gexec_alt_ = nullptr; }
-  for (auto& kv : mtp_.graphs) cudaGraphExecDestroy(kv.second);
-  mtp_.graphs.clear();
+  clear_graphs(mtp_.graphs);
   for (auto& row : bdr_.sgraph) for (cudaGraphExec_t& ge : row) if (ge) { cudaGraphExecDestroy(ge); ge = nullptr; }
 }
 void Engine35::set_capture(const int* layers, int n) {
+  DevMemScope dm_scope(this);
   drop_pass_graphs();                                                    
   if (cap_) { cudaFree(cap_); cap_ = nullptr; }
   if (d_wkcopy_) { cudaFree(d_wkcopy_); d_wkcopy_ = nullptr; n_wkcopy_ = 0; }   
@@ -2664,9 +2705,7 @@ void Engine35::replay_commit(int rows) {
   const int rkey = rows + (keep ? 1000 : 0);
   auto it = rgraph_.find(rkey);                                         
   if (it == rgraph_.end()) {
-    cudaGraph_t g; cudaGraphExec_t ge; cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal); body(); cudaStreamEndCapture(st_, &g);
-    if (cudaGraphInstantiate(&ge, g, 0) != cudaSuccess) throw std::runtime_error("Engine35: replay graph instantiate failed");
-    cudaGraphDestroy(g); it = rgraph_.emplace(rkey, ge).first;
+    it = cache_graph(rgraph_, rkey, st_, "Engine35 replay", body);
   }
   if (opt_rp_async_) {                                                 
     if (opt_rp_defer_) { rp_launch(); cudaEventRecord(ev_v_, st_); rp_graph_ = it->second; rp_deferred_ = true; rp_pending_ = true; return; }   
@@ -2821,12 +2860,9 @@ void Engine35::set_opt(int key, int value) {
 static uint64_t fnv_words(uint64_t h, const std::vector<uint8_t>& b);
 // the graphs of the multi-stream pass and of its drafter (they hold the addresses and the settings they were captured with)
 void Engine35::ms_drop_graphs() {
-  for (auto& kv : ms_graph_) cudaGraphExecDestroy(kv.second);
-  ms_graph_.clear();
-  for (auto& kv : ms_dgraph_) cudaGraphExecDestroy(kv.second);
-  ms_dgraph_.clear();
-  for (auto& kv : ms_cgraph_) cudaGraphExecDestroy(kv.second);
-  ms_cgraph_.clear();
+  clear_graphs(ms_graph_);
+  clear_graphs(ms_dgraph_);
+  clear_graphs(ms_cgraph_);
 }
 // the attention post (rope, the KV store of each row into its stream's containers, the KV encode) and the attention of a pass
 void Engine35::ms_attn_post(Q35Layer& Y, const Q35AttnPostArgs& X) {
@@ -3554,10 +3590,8 @@ void Engine35::ms_step(int M, const int32_t* slots, const int32_t* toks, int use
   else {
     const int key = ((M * 2 + (topk ? 1 : 0)) * 2 + ms_par_) * 2 + (smp ? 1 : 0); auto it = ms_graph_.find(key);
     if (it == ms_graph_.end()) {
-      cudaGraph_t g; cudaGraphExec_t ge; cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal); pass_body(M, true, nlayers_, HEAD_ALL, topk, false, false);
-      cudaStreamEndCapture(st_, &g);
-      if (cudaGraphInstantiate(&ge, g, 0) != cudaSuccess) throw std::runtime_error("ms_step: graph instantiate failed");
-      cudaGraphDestroy(g); it = ms_graph_.emplace(key, ge).first;
+      it = cache_graph(ms_graph_, key, st_, "ms_step",
+                       [&] { pass_body(M, true, nlayers_, HEAD_ALL, topk, false, false); });
     }
     cudaGraphLaunch(it->second, st_);
   }
@@ -3654,9 +3688,7 @@ void Engine35::ms_ctx_push(int use_graph) {
   if (!use_graph) { bdr_ctx_ms(m); return; }
   auto it = ms_cgraph_.find(m);
   if (it == ms_cgraph_.end()) {
-    cudaGraph_t g = nullptr; cudaGraphExec_t ge = nullptr; cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal); bdr_ctx_ms(m); cudaStreamEndCapture(st_, &g);
-    if (!g || cudaGraphInstantiate(&ge, g, 0) != cudaSuccess) throw std::runtime_error("ms_ctx_push: graph capture failed");
-    cudaGraphDestroy(g); it = ms_cgraph_.emplace(m, ge).first;
+    it = cache_graph(ms_cgraph_, m, st_, "ms_ctx_push", [&] { bdr_ctx_ms(m); });
   }
   cudaGraphLaunch(it->second, st_);
 }
@@ -3752,9 +3784,7 @@ void Engine35::ms_draft(int M, const int32_t* slots, const int32_t* toks, const 
     else {
       const int key = (R * 32 + ng) * 32 + J; auto it = ms_dgraph_.find(key);
       if (it == ms_dgraph_.end()) {
-        cudaGraph_t g = nullptr; cudaGraphExec_t ge = nullptr; cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal); bdr_block_ms(R, ng, J); cudaStreamEndCapture(st_, &g);
-        if (!g || cudaGraphInstantiate(&ge, g, 0) != cudaSuccess) throw std::runtime_error("ms_draft: graph capture failed");
-        cudaGraphDestroy(g); it = ms_dgraph_.emplace(key, ge).first;
+        it = cache_graph(ms_dgraph_, key, st_, "ms_draft", [&] { bdr_block_ms(R, ng, J); });
       }
       cudaGraphLaunch(it->second, st_);
     }
@@ -3771,10 +3801,8 @@ void Engine35::run_pass(int M, bool commit, int head_mode, bool topk, bool nll, 
   const bool rd = commit && M > HM_;                                     // a pass of a read (its graphs are kept LRU, read_graph_room)
   if (it == pgraph_.end()) {
     if (rd) read_graph_room();
-    cudaGraph_t g; cudaGraphExec_t ge; cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal); pass_body(M, commit, nlayers_, head_mode, topk, nll, false);
-    cudaStreamEndCapture(st_, &g);
-    if (cudaGraphInstantiate(&ge, g, 0) != cudaSuccess) throw std::runtime_error("Engine35: graph instantiate failed");
-    cudaGraphDestroy(g); it = pgraph_.emplace(key, ge).first;
+    it = cache_graph(pgraph_, key, st_, "Engine35 pass",
+                     [&] { pass_body(M, commit, nlayers_, head_mode, topk, nll, false); });
   }
   if (rd) pg_use_[key] = ++pg_tick_;
   cudaGraphLaunch(it->second, st_);
@@ -3850,6 +3878,15 @@ bool Engine35::layer_prepare() {
     layer_unavailable_=true;
     std::fprintf(stderr,"[q35_layer] capacity fallback; no context reduction\n");return false;
   }
+  if (ovl_req) {
+    if (!nb_st_) {
+      int low = 0, high = 0;
+      check_cuda(cudaDeviceGetStreamPriorityRange(&low, &high), "layer_prepare", "cudaDeviceGetStreamPriorityRange");
+      check_cuda(cudaStreamCreateWithPriority(&nb_st_, cudaStreamNonBlocking, high), "layer_prepare", "cudaStreamCreateWithPriority");
+    }
+    for (auto& event : nb_e1_) if (!event) create_event(event);
+    for (auto& event : nb_e2_) if (!event) create_event(event);
+  }
   DevMemScope dm_scope(this);
   if (cache_w) { layer_weights_=dz35<uint4>(extra); layer_weight_bytes_=extra; }
   else { layer_weights_=nullptr; layer_weight_bytes_=0; }
@@ -3859,8 +3896,6 @@ bool Engine35::layer_prepare() {
   if(ncap){tc_dq_=dz35<int8_t>((size_t)ncap*2048*H_);tc_da_=dz35<float>((size_t)ncap*2048*(H_/512)*4);}
   ovl_=overlap?1:0;
   if(ovl_req) {
-    int lo=0,hi=0;cudaDeviceGetStreamPriorityRange(&lo,&hi);cudaStreamCreateWithPriority(&nb_st_,cudaStreamNonBlocking,hi);
-    for(int i=0;i<2;++i){cudaEventCreateWithFlags(&nb_e1_[i],cudaEventDisableTiming);cudaEventCreateWithFlags(&nb_e2_[i],cudaEventDisableTiming);}
     nb_pmx_[0]=pmix_big_;nb_z_[0]=z_;nb_cq_[0]=gq_;nb_ck_[0]=gk_;nb_cv_[0]=gv_;nb_cb_[0]=gbeta_;nb_cg_[0]=gg_;nb_core_[0]=core_;
   }
   if(overlap) {
@@ -4335,7 +4370,11 @@ int Engine35::prefill_chunks(const int32_t* ids, int n) {
 }
 int Engine35::prefill_rows_k20(const int32_t* ids, int n, int32_t* out_argmax, int32_t* k20_ids, float* k20_vals) {
   if (!smp_ || !q35_smp2_on()) throw std::runtime_error("prefill_rows_k20: needs SMP on (set_sampling T > 0) and SMP 2");
-  if (!d_k20v_) { d_k20v_ = dz35<float>((size_t)Pmax_ * Q35_SMP_K * 4); d_k20i_ = dz35<int>((size_t)Pmax_ * Q35_SMP_K * 4); }
+  {
+    DevMemScope dm_scope(this);
+    if (!d_k20v_) d_k20v_ = dz35<float>((size_t)Pmax_ * Q35_SMP_K * 4);
+    if (!d_k20i_) d_k20i_ = dz35<int>((size_t)Pmax_ * Q35_SMP_K * 4);
+  }
   drop_pass_graphs(); k20_on_ = true;                                    
   struct Off { Engine35* e; ~Off() { e->drop_pass_graphs(); e->k20_on_ = false; } } off{this};
   replay_fence();
@@ -4453,9 +4492,7 @@ void Engine35::decode(int32_t* out, int steps) {
     return;
   }
   if (!gexec_) {
-    cudaGraph_t g; cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal); pass_body(1, true, nlayers_, HEAD_LAST, false, false, true); cudaStreamEndCapture(st_, &g);
-    if (cudaGraphInstantiate(&gexec_, g, 0) != cudaSuccess) throw std::runtime_error("decode: graph instantiate failed");
-    cudaGraphDestroy(g);
+    gexec_ = capture_graph(st_, "decode", [&] { pass_body(1, true, nlayers_, HEAD_LAST, false, false, true); }).release();
   }
   launch_set_int(d_pos_, pos_, st_);
   for (int i = 0; i < steps; ++i) {
@@ -4553,15 +4590,24 @@ float Engine35::time_verify(int M, int mask, int iters) {
   const int hm = all ? HEAD_ALL : HEAD_LAST; const bool topk = (mask & 1) != 0 && all;
   kskip_ = mask & ~15; const int key = M * 64 + hm * 4 + (topk ? 2 : 0) + 100000 * (kskip_ >> 4) + (opt_kconv_ ? (1 << 30) : 0)
                                        + (wk_pass(M, false, hm) ? (1 << 29) : 0) + (atx_ ? (1 << 28) : 0);
-  if (kskip_ && !pgraph_.count(key)) {                                  
-    cudaGraph_t g; cudaGraphExec_t ge; cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal); pass_body(M, false, nlayers_, hm, topk, false, false);
-    cudaStreamEndCapture(st_, &g); cudaGraphInstantiate(&ge, g, 0); cudaGraphDestroy(g); pgraph_.emplace(key, ge); }
+  try {
+    if (kskip_ && !pgraph_.count(key))
+      cache_graph(pgraph_, key, st_, "time_verify", [&] { pass_body(M, false, nlayers_, hm, topk, false, false); });
+  } catch (...) {
+    kskip_ = 0;
+    throw;
+  }
   kskip_ = 0;
   auto run = [&]() { if (mask & ~15) cudaGraphLaunch(pgraph_.at(key), st_); else run_pass(M, false, hm, topk, false, true); };
   for (int i = 0; i < 3; ++i) run();
-  cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
-  cudaEventRecord(a, st_); for (int i = 0; i < iters; ++i) run(); cudaEventRecord(b, st_); cudaEventSynchronize(b);
-  float ms = 0.f; cudaEventElapsedTime(&ms, a, b); cudaEventDestroy(a); cudaEventDestroy(b);
+  auto timing_event = [] {
+    cudaEvent_t event = nullptr;
+    check_cuda(cudaEventCreate(&event), "time_verify", "cudaEventCreate");
+    return std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, decltype(&cudaEventDestroy)>(event, cudaEventDestroy);
+  };
+  auto a = timing_event(), b = timing_event();
+  cudaEventRecord(a.get(), st_); for (int i = 0; i < iters; ++i) run(); cudaEventRecord(b.get(), st_); cudaEventSynchronize(b.get());
+  float ms = 0.f; cudaEventElapsedTime(&ms, a.get(), b.get());
   const cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) throw std::runtime_error(std::string("time_verify: ") + cudaGetErrorString(e));
   return ms / (float)iters;
 }
@@ -4651,9 +4697,7 @@ void Engine35::run_mtp(int M, bool head, bool use_graph) {
   if (!use_graph) { mtp_pass(M, head); return; }
   const int key = M * 2 + (head ? 1 : 0) + (opt_mtp_log_ ? 1000000 : 0) + (atx_ ? 2000000 : 0); auto it = mtp_.graphs.find(key);
   if (it == mtp_.graphs.end()) {
-    cudaGraph_t g; cudaGraphExec_t ge; cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal); mtp_pass(M, head); cudaStreamEndCapture(st_, &g);
-    if (cudaGraphInstantiate(&ge, g, 0) != cudaSuccess) throw std::runtime_error("Engine35: MTP graph instantiate failed");
-    cudaGraphDestroy(g); it = mtp_.graphs.emplace(key, ge).first;
+    it = cache_graph(mtp_.graphs, key, st_, "Engine35 MTP", [&] { mtp_pass(M, head); });
   }
   cudaGraphLaunch(it->second, st_);
 }
@@ -4940,19 +4984,13 @@ void Engine35::prepare_wide(int max_rows) {
     if (M > max_rows || M > kVerifyMax || (M == 32 && xw_rows_ < 32)) continue;   // 32-row copy passes only with the exact-sum GEMV
     const int key = M * 64 + HEAD_ALL * 4 + 2 + (opt_kconv_ ? (1 << 30) : 0) + (wk_pass(M, false, HEAD_ALL) ? (1 << 29) : 0) + (atx_ ? (1 << 28) : 0) + (smp_ ? (1 << 27) : 0);
     if (pgraph_.count(key)) continue;
-    cudaGraph_t g; cudaGraphExec_t ge; cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal); pass_body(M, false, nlayers_, HEAD_ALL, true, false, false);
-    cudaStreamEndCapture(st_, &g);
-    if (cudaGraphInstantiate(&ge, g, 0) != cudaSuccess) throw std::runtime_error("prepare_wide: graph instantiate failed");
-    cudaGraphDestroy(g); pgraph_.emplace(key, ge);
+    cache_graph(pgraph_, key, st_, "prepare_wide",
+                [&] { pass_body(M, false, nlayers_, HEAD_ALL, true, false, false); });
   }
   if (opt_replay_graph_) {
     for (int rows = 1; rows <= std::min(max_rows, (int)kVerifyMax); ++rows) {
       if (rgraph_.count(rows)) continue;
-      cudaGraph_t g; cudaGraphExec_t ge; cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal);
-      replay_body(rows, /*keep=*/false);
-      cudaStreamEndCapture(st_, &g);
-      if (cudaGraphInstantiate(&ge, g, 0) != cudaSuccess) throw std::runtime_error("prepare_wide: replay graph instantiate failed");
-      cudaGraphDestroy(g); rgraph_.emplace(rows, ge);
+      cache_graph(rgraph_, rows, st_, "prepare_wide replay", [&] { replay_body(rows, /*keep=*/false); });
     }
   }
   const cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) throw std::runtime_error(std::string("prepare_wide: ") + cudaGetErrorString(e));
@@ -5338,11 +5376,7 @@ void Engine35::bdraft_step(int n_ctx, int pos_ctx, int draft, int use_graph) {
   auto body = [&] { if (n_ctx) bdr_ctx_rows(nullptr, 0, n_ctx); if (draft) bdr_block(draft >= 2 ? BDR_B : 8); };   
   if (!use_graph) { body(); rp_launch(); return; }
   cudaGraphExec_t& ge = bdr_.sgraph[draft >= 2 ? 2 : (draft ? 1 : 0)][n_ctx];
-  if (!ge) {
-    cudaGraph_t g = nullptr; cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal); body(); cudaStreamEndCapture(st_, &g);
-    if (!g || cudaGraphInstantiate(&ge, g, 0) != cudaSuccess) throw std::runtime_error("bdraft_step: graph capture failed");
-    cudaGraphDestroy(g);
-  }
+  if (!ge) ge = capture_graph(st_, "bdraft_step", body).release();
   cudaGraphLaunch(ge, st_); rp_launch();                               
 }
 void Engine35::bdraft_ring(int layer, int slot0, int n, uint16_t* k_out, uint16_t* v_out) {

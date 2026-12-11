@@ -73,7 +73,7 @@ class Engine35 {
 public:
   Engine35(const std::string& path, int max_ctx, int flags);
   Engine35(const std::string& path, int max_ctx, int flags, const std::vector<int>& devices);
-  ~Engine35();
+  ~Engine35() noexcept;
   int tp_size() const { return tp_size_; }
   size_t lno_bytes() const { return lno_bytes_; }
   size_t peer_lno_bytes() const { return peer_ ? peer_->lno_bytes_ : 0; }
@@ -381,6 +381,7 @@ private:
   float* d_k20v_ = nullptr; int* d_k20i_ = nullptr; bool k20_on_ = false;   
   DevTensor* tensor_by_name(const std::string& name);
   void drop_pass_graphs();
+  void clear_pass_graphs() noexcept;
 public:
   bool hcap_on() const { return bdr_.on && bdr_.hb_on; }
   bool greedy_on() const { return smp_ == 0; }
@@ -392,7 +393,7 @@ private:
   [[noreturn]] static void no_d3() { throw std::runtime_error("qwen3_5 engine: lazy D3 mode is not supported (use the eager MTP draft)"); }
   enum { HEAD_NONE = 0, HEAD_LAST = 1, HEAD_ALL = 2 };
   enum class SliceKind { None, RowSplit, ColSplit, Qkv3Seg };
-  Engine35(const std::string& path, int max_ctx, int flags, const TpConfig& tp);
+  Engine35() = default;
   void init(const std::string& path, int max_ctx, int flags, const TpConfig& tp);
   DevTensor up(const std::string& name, int force_workers = 0, const Container* src = nullptr);
   DevTensor up_tp(const std::string& name, SliceKind slice, int force_workers = 0, const Container* src = nullptr);
@@ -431,7 +432,7 @@ private:
   void upload_rows(const int32_t* ids, int M, const int32_t* targets);
   Model m_; std::vector<Q35Layer> L_; DevTensor head_; uint16_t *fnorm_ = nullptr, *emb_ = nullptr; Q35Mtp mtp_; size_t part_floats_ = 0; int vt_slot_ = 0;
   int V_ = 0, H_ = 0, F_ = 0, nlayers_ = 0, max_ctx_ = 0, splits_ = 32, want_ = 0, pos_ = 0, last_M_ = 0, flags_ = 0;
-  int tp_size_ = 1, tp_rank_ = 0, dev_id_ = 0, peer_dev_id_ = -1;
+  int tp_size_ = 1, tp_rank_ = 0, dev_id_ = -1, peer_dev_id_ = -1;
   bool tp_same_gpu_ = false, tp_p2p_ = false, tp_p2p_opt_ = true, tp_head_shard_ = true;
   static constexpr int kTpChunks = 8;
   bool tp_host_legacy_ = false, tp_host_zc_ = true, tp_host_bf16_ = false, tp_host_mapped_ = false;
@@ -550,7 +551,7 @@ private:
   cudaStream_t st2_{}; cudaEvent_t ev_v_{}, ev_rp_{}; bool rp_pending_ = false; int opt_rp_async_ = 1;   
   
   
-  int opt_rp_defer_ = 0; cudaGraphExec_t rp_graph_ = nullptr; bool rp_deferred_ = false;   
+  int opt_rp_defer_ = 0; cudaGraphExec_t rp_graph_ = nullptr; bool rp_deferred_ = false;  // borrows from rgraph_
   void rp_launch() { if (rp_deferred_) { cudaStreamWaitEvent(st2_, ev_v_, 0); cudaGraphLaunch(rp_graph_, st2_); cudaEventRecord(ev_rp_, st2_); rp_deferred_ = false; } }
   void replay_fence() { if (rp_pending_) { rp_launch(); cudaStreamWaitEvent(st_, ev_rp_, 0); rp_pending_ = false; } }
   void replay_body(int rows, bool keep);

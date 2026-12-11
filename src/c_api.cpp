@@ -12,6 +12,7 @@
 #include <string>
 #include <atomic>
 #include <algorithm>
+#include <memory>
 #include <vector>
 namespace yskn { extern std::atomic<int> g_specx_cancel; }   
 static thread_local std::string g_err;
@@ -38,11 +39,11 @@ static void ms_gate(yskn_engine* e) { if (e && e->q) e->q->ms_gate(); }
 extern "C" yskn_engine* yskn_open(const char* path, int max_ctx, int device, int flags) {
   try { if (!path) throw std::runtime_error("yskn_open: null path");
     yskn::select_gpu(device); std::string arch; { yskn::Container c; c.open(path); arch = c.model.arch; }
-    yskn_engine* r = new yskn_engine{};
+    auto r = std::make_unique<yskn_engine>();
     if (arch == "qwen3_5") r->q = new yskn::Engine35(path, max_ctx, flags);
     else if (arch == "gemma4") r->g4 = new yskn::EngineGemma4(path, max_ctx, flags);
-    else { delete r; throw std::runtime_error("yskn_open: unsupported model architecture: " + arch); }
-    r->dev = device; return r; } catch (const std::exception& ex) { g_err = ex.what(); return nullptr; }
+    else throw std::runtime_error("yskn_open: unsupported model architecture: " + arch);
+    r->dev = device; return r.release(); } catch (const std::exception& ex) { g_err = ex.what(); return nullptr; }
 }
 extern "C" yskn_engine* yskn_open_tp(const char* path, int max_ctx, const int32_t* devices, int n_devices, int flags) {
   try {
@@ -53,13 +54,13 @@ extern "C" yskn_engine* yskn_open_tp(const char* path, int max_ctx, const int32_
     std::vector<int> devs(devices, devices + n_devices);
     std::string arch;
     { yskn::Container c; c.open(path); arch = c.model.arch; }
-    yskn_engine* r = new yskn_engine{};
+    auto r = std::make_unique<yskn_engine>();
     if (arch == "qwen3_5") r->q = new yskn::Engine35(path, max_ctx, flags, devs);
-    else if (n_devices > 1) { delete r; throw std::runtime_error("yskn_open_tp: TP=2 is currently supported for qwen3_5 models"); }
+    else if (n_devices > 1) throw std::runtime_error("yskn_open_tp: TP=2 is currently supported for qwen3_5 models");
     else if (arch == "gemma4") r->g4 = new yskn::EngineGemma4(path, max_ctx, flags);
-    else { delete r; throw std::runtime_error("yskn_open_tp: unsupported model architecture: " + arch); }
+    else throw std::runtime_error("yskn_open_tp: unsupported model architecture: " + arch);
     r->dev = devices[0];
-    return r;
+    return r.release();
   } catch (const std::exception& ex) { g_err = ex.what(); return nullptr; }
 }
 extern "C" void yskn_close(yskn_engine* e) { if (e) { try { on_gpu(e); } catch (const std::exception&) {} delete e->q; delete e->g4; delete e; } }
