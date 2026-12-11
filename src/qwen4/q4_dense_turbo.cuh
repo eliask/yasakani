@@ -91,8 +91,8 @@ struct Q4DenseTurboWorkspace {
   float*    d_lno_alpha     = nullptr;  // [max_T * 16]
   float*    d_y_tmp         = nullptr;  // [max_T * 2048]
   float*    d_y_part2       = nullptr;  // [2 * max_T * 2048] Split-K=2 partial for LNORD/Q8 gdn.out & qsa.o
-  float*    d_lm_val        = nullptr;  // [1024] Stage-1 LM Head per-CTA max values
-  int32_t*  d_lm_idx        = nullptr;  // [1024] Stage-1 LM Head per-CTA argmax indices
+  float*    d_lm_val        = nullptr;  // [min(max_T, 8), 1024] LM head per-CTA max values
+  int32_t*  d_lm_idx        = nullptr;  // [min(max_T, 8), 1024] LM head per-CTA argmax indices
 
   int max_T = 0;
 
@@ -161,16 +161,13 @@ cudaError_t q4_dense_gemv_lnord_ext(
     const int8_t* qx_ext, const float* alpha_ext, float* y_out, int T,
     bool use_pdl, cudaStream_t stream);
 
-// Standalone Ultra-Fast 64-CTA HC_combine_norm (outputs H', Hn_next, Hn_h_next, optional Q8 qx/xsc)
-cudaError_t q4_hc_combine_norm_turbo(
-    Q4DenseTurboWorkspace& ws, const float* y, const Q4HcCombineNormDesc& hc,
-    int T, bool use_pdl, cudaStream_t stream);
-
+#if defined(YSKN_HIP)
 // Fused [2048, 4096] GEMV + HC_combine_norm (gdn.out / qsa.o — ZERO y[2048] round-trip at M=1!)
 cudaError_t q4_dense_out_hc_lnord(
     Q4DenseTurboWorkspace& ws, const Q4LnordDenseWeightView& w,
     const float* x_f32, const Q4HcCombineNormDesc& hc,
     int T, bool pre_rotated, bool use_pdl, cudaStream_t stream);
+#endif
 
 // ============================================================================
 // Component 2: Ultra-Fused HC_pre (NVFP4 / Q8_32 / MXFP8)
@@ -189,6 +186,7 @@ cudaError_t q4_hc_pre_nvfp4(
     float* x_out, __half* x_h_out, float* inj_out,
     int T, bool single_kernel_m1, bool use_pdl, cudaStream_t stream);
 
+#if defined(YSKN_HIP)
 cudaError_t q4_hc_pre_q8(
     Q4DenseTurboWorkspace& ws,
     const Q4Q8WeightView& w_down,      // [256, 8192]
@@ -197,6 +195,7 @@ cudaError_t q4_hc_pre_q8(
     const float* Hn, const int32_t* Hn_qx, const float* Hn_xsc,
     float* x_out, __half* x_h_out, float* inj_out,
     int T, bool single_kernel_m1, bool use_pdl, cudaStream_t stream);
+#endif
 
 cudaError_t q4_hc_pre_mxfp8(
     Q4DenseTurboWorkspace& ws,
@@ -220,11 +219,12 @@ cudaError_t q4_lm_head_argmax_nvfp4(
     int32_t* out_token, float* out_logit_opt, float* logits_opt,
     bool use_pdl, cudaStream_t stream);
 
+// Writes T token IDs, optional T top scores and optional [T, N] logits.
 cudaError_t q4_lm_head_argmax_q8(
     Q4DenseTurboWorkspace& ws,
     const Q4Q8WeightView& w, const float* x_f32,
     int32_t* out_token, float* out_logit_opt, float* logits_opt,
-    bool use_pdl, cudaStream_t stream);
+    bool use_pdl, cudaStream_t stream, int T = 1);
 
 #if defined(YSKN_HIP_RDNA4)
 // 2-bit Lloyd-Max LM Head screening table for RDNA 4 (idea: TensorFold head_screen.hpp, Apache-2.0).

@@ -85,9 +85,11 @@ void launch_q4_hc_pre_prefill_hdirect_hip(const Q4Weight& down, const Q4Weight& 
 void launch_q4_linear_tc_m8(const Q4Weight& w, const float* x, const __half* x_h_opt,
                             const int32_t* qx_opt, const float* xsc_opt,
                             float* y, int T, cudaStream_t s, bool add = false);
+#if defined(YSKN_HIP)
 // Split-K=2 (256-CTA) Zero-SHFL Q8_32 INT8-TC for [2048, 4096] -> writes [2, T, 2048] partials for fused HC combine!
 void launch_q4_linear_tc_m8_q8_sk2(const Q4Weight& w, const int32_t* qx, const float* xsc,
                                    float* y_part2, int T, cudaStream_t s);
+#endif
 // 1020-CTA Fused M=2..8 Tensor Core LM Head + Per-Token Argmax (also writes d_logits_8 for get_logits)
 void launch_q4_lm_head_tc_m8_argmax(const Q4Weight& w, const float* x, const __half* x_h_opt,
                                     const int32_t* qx_opt, const float* xsc_opt,

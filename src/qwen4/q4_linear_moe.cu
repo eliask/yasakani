@@ -218,7 +218,7 @@ __device__ __forceinline__ uint4 lb_ldca_u4(const uint4* p) {
 #endif
 }
 
-__device__ __forceinline__ int4 lb_ldca_i4(const int4* p) {
+[[maybe_unused]] __device__ __forceinline__ int4 lb_ldca_i4(const int4* p) {
 #if Q4_NO_PTX || Q4_FORCE_SM70
   return *p;
 #else
@@ -3686,6 +3686,7 @@ __global__ void __launch_bounds__(KW * 32, KW == 1 ? (FMT == 1 ? 16 : 8) : (FMT 
   if constexpr (UsePDL) lb_pdl_trigger();
 }
 
+#if defined(YSKN_HIP)
 // Split-K=2 (256-CTA) Zero-SHFL Q8_32 INT8-TC for [2048, 4096] (gdn.out & qsa.o on p1_max32 M=2..8!)
 //   - Grid: dim3(ntiles=128, 2) = 256 CTAs (saturates all 170 SMs!), Block: 128 thr (4 warps, 16 blocks/warp)
 //   - Writes [2, T, N] partials into L2-resident y_part2 for zero-atomic fused HC_combine_norm!
@@ -3825,6 +3826,7 @@ __global__ void __launch_bounds__(128, 6) k_linear_tc_m8_q8_sk2_pdl(
   if constexpr (UsePDL) lb_pdl_trigger();
 #endif
 }
+#endif
 #endif
 
 #if defined(YSKN_HIP_RDNA4)
@@ -4133,6 +4135,7 @@ __global__ void __launch_bounds__(256, 2) k_linear_q8_lds_m16_hip(
 }
 #endif
 
+#if defined(YSKN_HIP)
 // 1020-CTA 128-Bit Burst + 2-Stage Prefetch + Bank-Conflict-Free SMEM-Staged Persistent M=2..8 Q8_32 LM Head!
 //   - Stages s_qx[8][516] (+4 padding = 0 SMEM bank conflicts!) and s_xsc[8][64] once per CTA!
 //   - 128-bit q4_ldl2pf_u4 (4x fewer LSU ops than LDG.32!) + 2-stage register prefetch across 64 Q8 blocks!
@@ -4538,6 +4541,7 @@ __global__ void __launch_bounds__(128, 4) k_lm_head_tc_m8_q8_1020_pdl(
   if constexpr (UsePDL) lb_pdl_trigger();
 #endif
 }
+#endif
 #endif
 
 // 1020-CTA Persistent Fused M=2..8 Tensor Core LM Head + Per-Token Argmax (FMT: 0=NVFP4, 1=Q8_32)
@@ -8274,6 +8278,7 @@ void launch_q4_linear_tc_m8(const Q4Weight& w, const float* x, const __half* x_h
   launch_q4_linear(w, x, x_h_opt, y, T, s, add);
 }
 
+#if defined(YSKN_HIP)
 void launch_q4_linear_tc_m8_q8_sk2(const Q4Weight& w, const int32_t* qx, const float* xsc,
                                    float* y_part2, int T, cudaStream_t s) {
 #if defined(YSKN_HIP_RDNA4)
@@ -8307,6 +8312,7 @@ void launch_q4_linear_tc_m8_q8_sk2(const Q4Weight& w, const int32_t* qx, const f
   }
 #endif
 }
+#endif
 
 void launch_q4_lm_head_tc_m8_argmax(const Q4Weight& w, const float* x, const __half* x_h_opt,
                                     const int32_t* qx_opt, const float* xsc_opt,
@@ -8320,6 +8326,7 @@ void launch_q4_lm_head_tc_m8_argmax(const Q4Weight& w, const float* x, const __h
     k_argmax_stage2_1020<false><<<dim3(1, T), 256, 0, s>>>(cta_val_8x1024, cta_idx_8x1024, kG, out_toks_8);
     return;
   }
+#if defined(YSKN_HIP)
   if (T >= 2 && T <= 8 && w.dtype == 2 && qx_opt && xsc_opt && (w.cols & 31) == 0) {
     if (w.cols == 2048) {
 #if defined(YSKN_HIP_RDNA4)
@@ -8353,6 +8360,7 @@ void launch_q4_lm_head_tc_m8_argmax(const Q4Weight& w, const float* x, const __h
     k_argmax_stage2_1020<false><<<dim3(1, T), 256, 0, s>>>(cta_val_8x1024, cta_idx_8x1024, kG, out_toks_8);
     return;
   }
+#endif
   launch_q4_linear_tc_m8(w, x, x_h_opt, qx_opt, xsc_opt, logits_8, T, s, false);
   launch_q4_argmax_batch(logits_8, w.rows, T, cta_val_8x1024, cta_idx_8x1024, out_toks_8, s);
 }

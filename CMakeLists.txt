@@ -354,6 +354,12 @@ if(YSKN_WITH_QWEN4)
     target_link_libraries(yskn_qwen4 PRIVATE CUDA::cudart)
   endif()
 
+  if(NOT YSKN_HIP)
+    add_executable(test_q4_dense_head_parity EXCLUDE_FROM_ALL src/qwen4/tests/test_q4_dense_head_parity.cpp)
+    target_link_libraries(test_q4_dense_head_parity PRIVATE q4_core)
+    set_target_properties(test_q4_dense_head_parity PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+  endif()
+
   if(YSKN_QWEN4_CLI)
     add_executable(qwen4_cli src/qwen4/qwen4_cli.cpp $<TARGET_OBJECTS:q4_core>)
     target_compile_definitions(qwen4_cli PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS ${_YSKN_Q4_SIM_DEFS})
