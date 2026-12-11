@@ -505,7 +505,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
 
   // GDN WY chunk64 prefill requires 85 KiB dynamic SMEM (Stage 1) + sm_80+ TF32 MMA on CUDA,
   // or 44 KiB LDS (kQ4GdnChunk64S1Smem) + native gfx12 FP16 WMMA on RDNA 4 (YSKN_HIP_RDNA4).
-  // Automatically select the 0-SMEM FP32-exact safe path on other AMD/AMD-SIM (64 KiB LDS) and V100/SM70-SIM.
+  // Other AMD and V100 paths can use the smaller portable WY workspace.
 #if defined(YSKN_HIP_RDNA4)
   use_gdn_chunk64_ = (!sim_amd_ && !is_sm70_mode_ && max_smem_per_block_ >= kQ4GdnChunk64S1Smem);
 #else
@@ -974,9 +974,9 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
 #endif
   if (use_gdn_chunk64_) {
 #if defined(YSKN_HIP_RDNA4)
-    gdn_wy_ = q4_gdn_chunk_create(16);
+    gdn_wy_ = q4_gdn_chunk_create(16, st_);
 #else
-    gdn_wy_ = q4_gdn_chunk_create(8);
+    gdn_wy_ = q4_gdn_chunk_create(8, st_);
 #endif
   }
   if (moe_is_lnord_) {
@@ -996,6 +996,9 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
   ck(cudaStreamSynchronize(nullptr), "init legacy stream sync");
 
   reset();
+  if (!use_gdn_chunk64_ && max_ctx_ >= 64) {
+    gdn_wy_ = q4_gdn_chunk_try_create_fallback(st_);
+  }
   const char* head_s = lm_head_.dtype == DT_LNORD_K8 ? "LNORD-K8"
                        : (lm_head_.dtype == DT_NVFP4 ? "NVFP4"
                        : (lm_head_.dtype == DT_Q8_32 ? "Q8" : "BF16"));
@@ -1020,7 +1023,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
               backend_tag_.c_str(),
               max_smem_per_block_ / 1024u,
               graph_allowed_ ? "ON" : "OFF(safe)",
-              use_gdn_chunk64_ ? "ON" : "OFF(safe)",
+              use_gdn_chunk64_ ? "ON" : (gdn_wy_ ? "ON(portable)" : "OFF(safe)"),
               double(vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
               double(host_ple_bytes_) / (1024.0 * 1024.0 * 1024.0),
               ple_s,
@@ -2250,13 +2253,14 @@ void EngineQwen4::run_decoder_layer(
       launch_q4_gdn_conv_l2_ab(d_qkvz_, d_ab_, lw.gdn_conv1d, gdn_conv_st, lw.gdn_A_log, lw.gdn_dt_bias,
                                q_dst, k_dst, v_dst, b_dst, g_dst, T, st_, /*write_state=*/false, qkvz8_dst);
       launch_q4_gdn_state(q_dst, k_dst, v_dst, b_dst, g_dst, gdn_S, d_gcore_, T, st_, /*write_state=*/false);
-    } else if (T >= 64 && use_gdn_chunk64_ && gdn_wy_ != nullptr) {
-      if (is_amd_mode_ || is_sm70_mode_) {
+    } else if (T >= 64 && gdn_wy_ != nullptr) {
+      if (use_gdn_chunk64_ && (is_amd_mode_ || is_sm70_mode_)) {
         validate_dynamic_smem(kQ4GdnChunk64S1Smem, "forward_tokens::launch_q4_gdn_prefill_chunk64");
       }
       launch_q4_gdn_prefill_chunk64(
           d_qkvz_, d_ab_, lw.gdn_conv1d, gdn_conv_st, lw.gdn_A_log, lw.gdn_dt_bias,
-          d_gq_, d_gk_, d_gv_, d_gz_, d_gbeta_, d_gg_, gdn_S, d_gcore_, T, gdn_wy_, st_);
+          d_gq_, d_gk_, d_gv_, use_gdn_chunk64_ ? d_gz_ : nullptr, d_gbeta_, d_gg_,
+          gdn_S, d_gcore_, T, *gdn_wy_);
     } else {
       launch_q4_gdn_conv_l2_ab(d_qkvz_, d_ab_, lw.gdn_conv1d, gdn_conv_st, lw.gdn_A_log, lw.gdn_dt_bias,
                                d_gq_, d_gk_, d_gv_, d_gbeta_, d_gg_, T, st_, /*write_state=*/true);
