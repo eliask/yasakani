@@ -11,7 +11,7 @@
 //   kring, vring (whole), rtag (whole); BF16 KV -> k, v (per head [0,pos) x 512 B); then the indexer: idx_kp_fp8 of the
 //   pos/4 complete groups (x 128 B), idx_kp_sc (x 4 B), the tail (128 f32 + pos0 + len);
 //   the drafter rings (5 layers x K, V, whole) when a drafter is loaded; the committed <think> flag of Looped-Qwen4 (int32,
-//   only when loop_passes > 1); the logits of the last position (V f32);
+//   only when loop_passes > 1); the logits of the last position (V f32, zeroed when unavailable);
 //   last the host section: the hybrid lookup controller (HybridSpecController::save_host_state in engine_qwen4.hpp:
 //   kQ4HostFixedBytes + 4 bytes per token when the lookup is on).  crc_payload covers everything after the header.
 //   v1 blobs (no host section) are refused: restoring one would leave the lookup history of another conversation.
@@ -36,6 +36,28 @@ namespace yskn_q4 {
 
 constexpr uint32_t kQ4StateVersion = 3;
 constexpr int32_t kQ4LoopMaxPasses = 8;
+
+// pos counts committed tokens. A valid row is either in the logits buffer or
+// still needs the LM head applied to the selected forward-pass row.
+class Q4FrontierLogits {
+ public:
+  void invalidate() noexcept { *this = {}; }
+  void publish(int32_t pos, int slot = -1) noexcept {
+    logits_valid_ = true;
+    logits_pos_ = pos;
+    last_logits_slot_ = slot;
+  }
+  bool valid_at(int32_t pos) const noexcept {
+    return logits_valid_ && pos > 0 && logits_pos_ == pos;
+  }
+  int slot() const noexcept { return last_logits_slot_; }
+  void mark_materialized() noexcept { last_logits_slot_ = -1; }
+
+ private:
+  bool logits_valid_ = false;
+  int32_t logits_pos_ = 0;
+  int last_logits_slot_ = -1;
+};
 
 // What the engine is; a blob is only restored into an engine whose values are all equal.
 struct Q4StateConfig {
@@ -72,7 +94,7 @@ struct Q4StateHeader {
   int32_t hybrid_on;      // v2: Q4StateConfig::hybrid_on
   uint32_t host_bytes;    // v2: bytes of the host section (the last ones of the blob)
   int32_t loop_passes, loop_core_start, loop_core_end, loop_think_only, loop_omega_bits;  // v3: Q4StateConfig
-  int32_t reserved2;      // 0
+  int32_t logits_unavailable;  // 0 = logits at pos (including earlier v3 blobs), 1 = no logits at pos
 };
 #pragma pack(pop)
 static_assert(sizeof(Q4StateHeader) == 136, "Q4StateHeader layout");
@@ -226,11 +248,11 @@ inline uint64_t q4_state_payload_bytes(const Q4StateConfig& c, int32_t pos) {
 }
 
 // Device byte size of a lightweight non-KV recurrent checkpoint slot:
-// equals `q4_state_payload_bytes(c, 0)` because the main 10-layer QSA Full-Attention KV cache
+// The main QSA KV cache
 // (`kp/vp/ks/vs`, `k_bf16/v_bf16`, `idx_kp_fp8/idx_kp_sc`) is strictly append-only over `[0..pos)`
-// and stays untouched in VRAM across rewinds.
+// and stays untouched in VRAM across rewinds. Truncation invalidates logits, so omit them too.
 inline uint64_t q4_ckpt_device_bytes(const Q4StateConfig& c) {
-  return q4_state_payload_bytes(c, 0);
+  return q4_state_payload_bytes(c, 0) - uint64_t(c.V) * 4;
 }
 
 inline constexpr int32_t kQ4CkptPromptRingSlots = 3;
@@ -310,7 +332,8 @@ inline uint64_t q4_state_blob_bytes(const Q4StateConfig& c, int32_t pos) {
 inline uint64_t q4_state_host_offset(const Q4StateHeader& h) { return h.total_bytes - h.host_bytes; }
 
 inline Q4StateHeader q4_state_make_header(const Q4StateConfig& c, uint64_t instance_id, int32_t pos, int32_t rope_delta,
-                                          int32_t draft_kv_pos, int32_t ple_ctx2_0, int32_t ple_ctx2_1, uint32_t crc_payload) {
+                                          int32_t draft_kv_pos, int32_t ple_ctx2_0, int32_t ple_ctx2_1, uint32_t crc_payload,
+                                          bool logits_valid = true) {
   Q4StateHeader h;
   std::memset(&h, 0, sizeof h);
   std::memcpy(h.magic, "YQ4S", 4);
@@ -329,6 +352,7 @@ inline Q4StateHeader q4_state_make_header(const Q4StateConfig& c, uint64_t insta
   h.ple_ctx2_0 = ple_ctx2_0; h.ple_ctx2_1 = ple_ctx2_1;
   h.crc_payload = crc_payload;
   h.steer_hash = c.steer_hash;
+  h.logits_unavailable = !logits_valid;
   h.crc_header = 0;
   h.crc_header = q4_crc32c(0, &h, sizeof h);
   return h;
@@ -370,7 +394,7 @@ inline bool q4_state_check(const void* blob, uint64_t n, const Q4StateConfig& c,
   if (h.rope_delta != 0) return no("multimodal state is not restored");
   if (h.draft_kv_pos < 0 || h.draft_kv_pos > h.pos) return no("bad saved drafter position");
   if (h.ple_ctx2_0 < 0 || h.ple_ctx2_0 >= c.V || h.ple_ctx2_1 < 0 || h.ple_ctx2_1 >= c.V) return no("bad saved PLE context");
-  if (h.reserved2 != 0) return no("bad saved state header (reserved fields)");
+  if (h.logits_unavailable != 0 && h.logits_unavailable != 1) return no("bad saved logits validity");
   if (h.host_bytes != q4_state_host_bytes(c, h.pos)) return no("bad saved state host section size");
   const uint64_t need = q4_state_blob_bytes(c, h.pos);
   if (h.total_bytes != need || n != need)

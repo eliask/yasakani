@@ -1633,7 +1633,7 @@ class EngineQwen4 {
       int32_t* out_tokens, int max_out, bool use_graph = true);
   void profile_decode(int iters = 16);
   void profile_verify_m8(int iters = 16);
-  void get_logits(std::vector<float>& out);
+  bool get_logits(std::vector<float>& out);
   void verify_nll(const int32_t* tokens, int32_t n_tokens, int32_t eval_start,
                   float* nll_out, int32_t* argmax_out, float* margin_out,
                   int32_t* nonfinite_out);
@@ -1766,10 +1766,12 @@ class EngineQwen4 {
   void destroy_graph();
   void release_resources() noexcept;
   void sync_streams_quiescent();
-  int32_t prefill_internal(const int32_t* ids, int N, std::vector<LayerChecksum>* out_chk, bool capture_prompt_ckpt);
+  int32_t prefill_internal(const int32_t* ids, int N, std::vector<LayerChecksum>* out_chk,
+                           bool capture_prompt_ckpt, bool compute_logits = true);
   void stage_ple_mmap_async(const int32_t* ids, int T);
   void materialize_logits();
-  template <class F> void state_segments(F&& f) const;
+  bool has_frontier_logits() const noexcept { return frontier_logits_.valid_at(pos_); }
+  template <class F> void state_segments(bool logits_valid, F&& f) const;
   template <class F> void ckpt_segments(F&& f) const;
 
   struct RecurrentCheckpointSlot {
@@ -1928,8 +1930,7 @@ class EngineQwen4 {
   Q4SamplingParams samp_cfg_{};
   Q4SplitMix64Rng rng_{0};
   std::vector<Q4TokenProb> spec_dist_scratch_;
-  bool logits_dirty_ = false;             // true after speculative round -> lazy 1-row lm_head in get_logits()
-  int last_logits_slot_ = 0;              // row index [0..7] inside d_x_/d_x_h_ for lazy get_logits()
+  Q4FrontierLogits frontier_logits_;
   Q4QsaVerifyMeta* d_qsa_metas_ = nullptr;  // [n_qsa_total_] device metadata for 1-kernel all-QSA snap/restore
   float* d_ver_gdn_qkvz8_ = nullptr;      // [30, 8, 8192] (7.50 MiB)
   float* d_ver_gdn_q8_ = nullptr;         // [30, 8, 2048] (1.88 MiB)

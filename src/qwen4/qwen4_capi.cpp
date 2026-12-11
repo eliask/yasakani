@@ -194,7 +194,10 @@ YSKN_Q4_API int32_t yskn_q4_get_logits(yskn_q4_engine* e,
   try {
     cudaSetDevice(e->device);
     std::vector<float> tmp;
-    e->eng->get_logits(tmp);
+    if (!e->eng->get_logits(tmp)) {
+      return set_err(YSKN_Q4_ERR_UNSUPPORTED,
+                     "Frontier logits are unavailable at the current position. Run a forward pass first.");
+    }
     std::memcpy(out_logits, tmp.data(), size_t(e->eng->vocab_size()) * sizeof(float));
     return YSKN_Q4_OK;
   } catch (const std::exception& ex) {

@@ -1330,6 +1330,7 @@ void EngineQwen4::commit_verify_tokens(const int32_t* ids_batch, int n_commit, i
   hybrid_.append_tokens(ids_batch, n_commit);
   append_committed_tokens(ids_batch, n_commit);
   pos_ = pos0 + n_commit;
+  frontier_logits_.publish(pos_, n_commit - 1);
 }
 
 void EngineQwen4::ensure_commit_graph() {
@@ -1599,8 +1600,7 @@ void EngineQwen4::reset() {
   // and sparse/gcap/rope_delta guards automatically recapture if needed!).
   pos_ = 0;
   rope_delta_ = 0;
-  logits_dirty_ = false;
-  last_logits_slot_ = 0;
+  frontier_logits_.invalidate();
   rng_.reseed(samp_cfg_.seed);
   cancel_token_.clear();
   ck(cudaMemsetAsync(d_bar_, 0, 1024 * sizeof(int32_t), st_), "reset d_bar");
@@ -3226,13 +3226,14 @@ int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerC
 }
 
 int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<LayerChecksum>* out_chk,
-                                      bool capture_prompt_ckpt) {
-  if (N < 0 || (N > 0 && !ids)) {
+                                      bool capture_prompt_ckpt, bool compute_logits) {
+  if (N <= 0 || !ids) {
     throw std::invalid_argument("EngineQwen4::prefill invalid ids");
   }
   if (pos_ + N > max_ctx_) {
     throw std::runtime_error("EngineQwen4::prefill exceeds max_ctx");
   }
+  frontier_logits_.invalidate();
   const bool do_pf_prof = (N >= 512) && PrefillProf::enabled();
   if (do_pf_prof) g_pf_prof.begin();
 #if defined(YSKN_HIP_RDNA4)
@@ -3279,7 +3280,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
       ck(cudaMemcpyAsync(d_pos0_, &pos_, sizeof(int32_t), cudaMemcpyHostToDevice, st_), "prefill pos0");
     }
     if (ple_is_mmap_) stage_ple_mmap_async(ids + off, T);
-    forward_tokens(T, is_last, is_last ? out_chk : nullptr);
+    forward_tokens(T, is_last && compute_logits, is_last ? out_chk : nullptr);
     ck(cudaGetLastError(), "prefill forward_tokens");
     if (dflash_) {
       if (pos_ + T <= dfl_keep_start) {
@@ -3331,8 +3332,9 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
     }
   }
   int32_t next_tok = 0;
-  logits_dirty_ = false;
-  ck(cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "prefill tok_out");
+  if (compute_logits) {
+    ck(cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "prefill tok_out");
+  }
   // Overlap CPU N-gram index build behind GPU completion of final prefill chunk (0 ms TTFT overhead, zero chunk jitter!)
   if (appended_off < N) {
     hybrid_.append_tokens(ids + appended_off, N - appended_off);
@@ -3341,9 +3343,12 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
   ck(cudaStreamSynchronize(st_), "prefill sync");
   ple_stage_busy_ = false;
   check_prefill_cancel();
-  next_tok = resolve_unmasked_greedy_last_tok(next_tok);
+  if (compute_logits) {
+    frontier_logits_.publish(pos_);
+    next_tok = resolve_unmasked_greedy_last_tok(next_tok);
+  }
   if (do_pf_prof) g_pf_prof.finish_and_print(N, st_);
-  if (capture_prompt_ckpt && N > 0) {
+  if (capture_prompt_ckpt) {
     capture_prompt_boundary_checkpoint();
   }
   return next_tok;
@@ -3425,6 +3430,7 @@ int32_t EngineQwen4::prefill_multimodal(
   };
   int off = 0;
   int vis_cursor = 0;
+  frontier_logits_.invalidate();
   while (off < N) {
     check_mm_cancel();
     int cap = (pos_ + kTmax > 2051) ? idx_chunk_cap : kTmax;
@@ -3480,7 +3486,6 @@ int32_t EngineQwen4::prefill_multimodal(
   rope_delta_ += static_cast<int>(mrope.mrope_position_delta);
 
   int32_t next_tok = 0;
-  logits_dirty_ = false;
   ck(cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "mm tok_out");
   hybrid_.append_tokens(ids.data(), N);
   ck(cudaStreamSynchronize(st_), "mm sync");
@@ -3488,6 +3493,7 @@ int32_t EngineQwen4::prefill_multimodal(
   check_mm_cancel();
   invalidate_checkpoints();
   reset_token_history(pos_);
+  frontier_logits_.publish(pos_);
   next_tok = resolve_unmasked_greedy_last_tok(next_tok);
   return next_tok;
 }
@@ -3497,6 +3503,7 @@ int32_t EngineQwen4::decode_one(int32_t tok_id, bool use_graph, bool update_draf
     throw std::runtime_error("EngineQwen4::decode_one exceeds max_ctx");
   }
   maybe_capture_rolling_checkpoint();
+  frontier_logits_.invalidate();
   const bool sparse_now = (pos_ + 1 > 2051);
   const int cur_groups = (pos_ + 1) / 4;
   const int max_groups_alloc = (max_ctx_ + 3) / 4;
@@ -3535,19 +3542,16 @@ int32_t EngineQwen4::decode_one(int32_t tok_id, bool use_graph, bool update_draf
   append_committed_tokens(&tok_id, 1);
   pos_ += 1;
   int32_t next_tok = 0;
-#if defined(YSKN_HIP_RDNA4)
-  if (lm_head_.dtype == DT_Q8_32 && head_screen_.ready()) {
-    logits_dirty_ = true;
-    last_logits_slot_ = 0;
-  } else {
-    logits_dirty_ = false;
-  }
-#else
-  logits_dirty_ = false;
-#endif
   ck(cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "dec tok_out");
   ck(cudaStreamSynchronize(st_), "dec sync");
   ple_stage_busy_ = false;
+  int logits_slot = -1;
+#if defined(YSKN_HIP_RDNA4)
+  if (lm_head_.dtype == DT_Q8_32 && head_screen_.ready()) {
+    logits_slot = 0;
+  }
+#endif
+  frontier_logits_.publish(pos_, logits_slot);
   return resolve_unmasked_greedy_last_tok(next_tok);
 }
 
@@ -3589,6 +3593,7 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
 
   ensure_verify_buffers();
   maybe_capture_rolling_checkpoint();
+  frontier_logits_.invalidate();
   const int pos0 = pos_;
 #if defined(YSKN_HIP_RDNA4)
   const bool can_m16 = (pos0 + 16 <= max_ctx_) && (!loop_.on || loop_.max_tokens >= 16);
@@ -4112,8 +4117,7 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
   append_committed_tokens(verify_ids, n_commit);
 
   pos_ = pos0 + n_commit;
-  logits_dirty_ = true;
-  last_logits_slot_ = n_commit - 1;
+  frontier_logits_.publish(pos_, n_commit - 1);
 
   res.n_tokens = n_emit;
   res.n_drafted = draft_cap;
@@ -4123,9 +4127,13 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
 }
 
 void EngineQwen4::materialize_logits() {
-  if (!logits_dirty_) return;
-  const float* x_row = d_x_ + size_t(last_logits_slot_) * H_;
-  const __half* x_h_row = d_x_h_ + size_t(last_logits_slot_) * H_;
+  if (!has_frontier_logits()) {
+    throw std::logic_error("Frontier logits are unavailable at the current position. Run a forward pass first.");
+  }
+  const int slot = frontier_logits_.slot();
+  if (slot < 0) return;
+  const float* x_row = d_x_ + size_t(slot) * H_;
+  const __half* x_h_row = d_x_h_ + size_t(slot) * H_;
   if (lm_head_.dtype == DT_NVFP4) {
     ck(q4_lm_head_argmax_nvfp4(dt_ws_, as_nvfp4_view(lm_head_), x_h_row, d_tok_out_, nullptr, d_logits_, false, st_), "lazy logits nvfp4");
   } else if (lm_head_.dtype == DT_Q8_32) {
@@ -4135,15 +4143,22 @@ void EngineQwen4::materialize_logits() {
   } else {
     run_linear(lm_head_, x_row, x_h_row, d_logits_, 1, false);
   }
-  logits_dirty_ = false;
+  frontier_logits_.mark_materialized();
 }
 
-void EngineQwen4::get_logits(std::vector<float>& out) {
-  materialize_logits();
+bool EngineQwen4::get_logits(std::vector<float>& out) {
+  if (!has_frontier_logits()) return false;
   out.resize(V_);
-  ck(cudaMemcpyAsync(out.data(), d_logits_, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_), "get_logits");
-  ck(cudaStreamSynchronize(st_), "get_logits sync");
+  try {
+    materialize_logits();
+    ck(cudaMemcpyAsync(out.data(), d_logits_, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_), "get_logits");
+    ck(cudaStreamSynchronize(st_), "get_logits sync");
+  } catch (...) {
+    frontier_logits_.invalidate();
+    throw;
+  }
   apply_suppress_host(out.data());
+  return true;
 }
 
 void EngineQwen4::verify_batch_logits(
@@ -4191,6 +4206,7 @@ void EngineQwen4::verify_batch_logits(
   if (pos_ + 8 <= max_ctx_ && (!loop_.on || loop_.max_tokens >= 8)) {
     ensure_verify_buffers();
     maybe_capture_rolling_checkpoint();
+    frontier_logits_.invalidate();
     int32_t ids8[8];
     for (int i = 0; i < n; ++i) ids8[i] = tokens[i];
     for (int i = n; i < 8; ++i) ids8[i] = tokens[n - 1];
@@ -4233,8 +4249,6 @@ void EngineQwen4::verify_batch_logits(
     }
 
     commit_verify_tokens(ids8, n, pos0);
-    logits_dirty_ = true;
-    last_logits_slot_ = n - 1;
     return;
   }
 
@@ -4352,6 +4366,7 @@ void EngineQwen4::verify_nll(
 
     if (pos_ + 8 <= max_ctx_ && (!loop_.on || loop_.max_tokens >= 8)) {
       ensure_verify_buffers();
+      frontier_logits_.invalidate();
       int32_t ids8[8];
       for (int i = 0; i < chunk; ++i) ids8[i] = chunk_toks[i];
       for (int i = chunk; i < 8; ++i) ids8[i] = chunk_toks[chunk - 1];
@@ -4373,8 +4388,6 @@ void EngineQwen4::verify_nll(
       }
       ple_stage_busy_ = false;
       commit_verify_tokens(ids8, chunk, pos0);
-      logits_dirty_ = true;
-      last_logits_slot_ = chunk - 1;
     } else {
       for (int k = 0; k < chunk; ++k) {
         (void)decode_one(chunk_toks[k], /*use_graph=*/false, /*update_draft=*/true);
@@ -4394,6 +4407,7 @@ void EngineQwen4::verify_nll(
 }
 
 void EngineQwen4::profile_decode(int iters) {
+  frontier_logits_.invalidate();
   if (!graph_allowed_ || loop_.on) {
     cudaEvent_t step_start = nullptr, step_end = nullptr;
     ck(cudaEventCreate(&step_start), "prof evStart");
@@ -4794,6 +4808,7 @@ void EngineQwen4::profile_decode(int iters) {
 }
 
 void EngineQwen4::profile_verify_m8(int iters) {
+  frontier_logits_.invalidate();
   ensure_verify_buffers();
   if (!graph_allowed_ || loop_.on) {
     cudaEvent_t step_start = nullptr, step_end = nullptr, c_start = nullptr, c_end = nullptr;
@@ -5305,10 +5320,10 @@ Q4StateConfig EngineQwen4::state_config() const {
   return c;
 }
 
-// Every device range of the blob payload, in its order (q4_state_blob.hpp); f(void* device, size_t bytes).  The sizes add up
-// to q4_state_payload_bytes(state_config(), pos_) (checked by state_save / state_restore).
+// Visit each device range in blob order. A null device pointer marks the reserved
+// space for unavailable logits. Segment sizes always sum to q4_state_payload_bytes.
 template <class F>
-void EngineQwen4::state_segments(F&& f) const {
+void EngineQwen4::state_segments(bool logits_valid, F&& f) const {
   const size_t P = size_t(pos_ > 0 ? pos_ : 0), M = size_t(max_ctx_);
   // the pools hold the base layers [0, n_gdn_base_) and then the extra-pass slots [n_gdn_base_, n_gdn_total_)
   if (n_gdn_total_ > 0) {
@@ -5357,7 +5372,7 @@ void EngineQwen4::state_segments(F&& f) const {
     }
   }
   if (loop_.on) f(loop_.d_think_state, sizeof(int32_t));  // the committed <think> flag (k_q4_loop_think_commit)
-  f(d_logits_, size_t(V_) * sizeof(float));
+  f(logits_valid ? d_logits_ : nullptr, size_t(V_) * sizeof(float));
 }
 
 uint64_t EngineQwen4::state_bytes() const {
@@ -5376,15 +5391,20 @@ uint64_t EngineQwen4::state_save(void* host, uint64_t cap) {
     throw Q4StateBadCall("state_save: the lookup history (" + std::to_string(hybrid_.history_size()) +
                          " tokens) is not the conversation (" + std::to_string(pos_) + ")");
   // quiescent point: the commit of a speculative round (st_ple_) and the PLE staging are over
+  const bool logits_valid = has_frontier_logits();
   ck(cudaStreamSynchronize(st_ple_), "state_save sync ple");
-  materialize_logits();
+  if (logits_valid) materialize_logits();
   ck(cudaStreamSynchronize(st_), "state_save sync");
   ple_stage_busy_ = false;
   uint8_t* const base = static_cast<uint8_t*>(host);
   uint8_t* w = base + sizeof(Q4StateHeader);
   cudaError_t ce = cudaSuccess;  // the first failed enqueue; later copies are skipped
-  state_segments([&](const void* d, size_t bytes) {
-    if (bytes && ce == cudaSuccess) ce = cudaMemcpyAsync(w, d, bytes, cudaMemcpyDeviceToHost, st_);
+  state_segments(logits_valid, [&](const void* d, size_t bytes) {
+    if (!d) {
+      std::memset(w, 0, bytes);
+    } else if (bytes && ce == cudaSuccess) {
+      ce = cudaMemcpyAsync(w, d, bytes, cudaMemcpyDeviceToHost, st_);
+    }
     w += bytes;
   });
   const cudaError_t se = cudaStreamSynchronize(st_);  // the copies queued are over before the buffer goes back
@@ -5395,7 +5415,8 @@ uint64_t EngineQwen4::state_save(void* host, uint64_t cap) {
   if (!hybrid_.save_host_state(w, size_t(host_n), pos_)) throw std::runtime_error("state_save: lookup state not saved");
   const uint32_t crc = q4_crc32c(0, base + sizeof(Q4StateHeader), size_t(need - sizeof(Q4StateHeader)));
   const int32_t dkv = dflash_ ? dflash_->kv_pos() : 0;
-  const Q4StateHeader hd = q4_state_make_header(cfg, instance_id_, pos_, rope_delta_, dkv, ple_ctx2_h_[0], ple_ctx2_h_[1], crc);
+  const Q4StateHeader hd = q4_state_make_header(
+      cfg, instance_id_, pos_, rope_delta_, dkv, ple_ctx2_h_[0], ple_ctx2_h_[1], crc, logits_valid);
   std::memcpy(base, &hd, sizeof hd);
   return need;
 }
@@ -5414,11 +5435,12 @@ void EngineQwen4::state_restore(const void* host, uint64_t n) {
   ck(cudaStreamSynchronize(st_), "state_restore sync");
   ple_stage_busy_ = false;
   const int32_t old_pos = pos_;
+  frontier_logits_.invalidate();
   pos_ = hd.pos;  // the segment sizes follow the saved position
   const uint8_t* r = static_cast<const uint8_t*>(host) + sizeof(Q4StateHeader);
   cudaError_t ce = cudaSuccess;
-  state_segments([&](void* d, size_t bytes) {
-    if (bytes && ce == cudaSuccess) ce = cudaMemcpyAsync(d, r, bytes, cudaMemcpyHostToDevice, st_);
+  state_segments(!hd.logits_unavailable, [&](void* d, size_t bytes) {
+    if (d && bytes && ce == cudaSuccess) ce = cudaMemcpyAsync(d, r, bytes, cudaMemcpyHostToDevice, st_);
     r += bytes;
   });
   const cudaError_t se = cudaStreamSynchronize(st_);  // the copies are over before the caller may reuse the buffer
@@ -5434,8 +5456,6 @@ void EngineQwen4::state_restore(const void* host, uint64_t n) {
   rope_delta_ = 0;
   ple_ctx2_h_[0] = hd.ple_ctx2_0;
   ple_ctx2_h_[1] = hd.ple_ctx2_1;
-  logits_dirty_ = false;  // d_logits_ holds the saved logits
-  last_logits_slot_ = 0;
   if (dflash_) dflash_->set_kv_pos(hd.draft_kv_pos);
   hybrid_ = std::move(hy);
   invalidate_checkpoints();
@@ -5448,6 +5468,7 @@ void EngineQwen4::state_restore(const void* host, uint64_t n) {
   } else {
     reset_token_history(pos_);
   }
+  if (!hd.logits_unavailable) frontier_logits_.publish(pos_);
   capture_prompt_boundary_checkpoint();
 }
 
@@ -5489,7 +5510,6 @@ void EngineQwen4::ckpt_segments(F&& f) const {
     }
   }
   if (loop_.on) f(loop_.d_think_state, sizeof(int32_t));
-  f(d_logits_, size_t(V_) * sizeof(float));
 }
 
 bool EngineQwen4::ensure_ckpt_slot_buf(RecurrentCheckpointSlot& slot, size_t need_bytes) noexcept {
@@ -5599,8 +5619,6 @@ bool EngineQwen4::capture_checkpoint_to_slot(int slot_idx) noexcept {
     if (hybrid_.enabled() && hybrid_.history_size() != pos_) return false;
 
     sync_streams_quiescent();
-    materialize_logits();
-    ck(cudaStreamSynchronize(st_), "ckpt materialize sync");
 
     const Q4StateConfig cfg = state_config();
     const uint64_t dev_bytes64 = q4_ckpt_device_bytes(cfg);
@@ -5722,7 +5740,8 @@ bool EngineQwen4::truncate(int32_t new_pos) {
       std::vector<int32_t> replay_from_zero(
           fed_history_.begin(), fed_history_.begin() + static_cast<ptrdiff_t>(new_pos));
       reset();
-      (void)prefill_internal(replay_from_zero.data(), new_pos, nullptr, /*capture_prompt_ckpt=*/true);
+      (void)prefill_internal(replay_from_zero.data(), new_pos, nullptr,
+                             /*capture_prompt_ckpt=*/true, /*compute_logits=*/false);
       return true;
     }
     return false;
@@ -5754,6 +5773,7 @@ bool EngineQwen4::truncate(int32_t new_pos) {
   }
 
   sync_streams_quiescent();
+  frontier_logits_.invalidate();
   const uint8_t* r = slot.host_buf;
   cudaError_t ce = cudaSuccess;
   ckpt_segments([&](void* d, size_t bytes) {
@@ -5778,8 +5798,6 @@ bool EngineQwen4::truncate(int32_t new_pos) {
   rope_delta_ = 0;
   ple_ctx2_h_[0] = slot.meta.ple_ctx2_0;
   ple_ctx2_h_[1] = slot.meta.ple_ctx2_1;
-  logits_dirty_ = false;
-  last_logits_slot_ = 0;
   if (dflash_) dflash_->set_kv_pos(slot.meta.draft_kv_pos);
   hybrid_ = std::move(hy);
 
@@ -5795,7 +5813,8 @@ bool EngineQwen4::truncate(int32_t new_pos) {
   }
 
   if (replay_len > 0) {
-    (void)prefill_internal(replay_ids.data(), replay_len, nullptr, /*capture_prompt_ckpt=*/false);
+    (void)prefill_internal(replay_ids.data(), replay_len, nullptr,
+                           /*capture_prompt_ckpt=*/false, /*compute_logits=*/false);
   }
   return true;
 }

@@ -116,6 +116,7 @@ class _MockEngineState:
         self.fed: List[int] = []
         self.cancelled = False
         self.logits = np.full(self.vocab_size, -20.0, dtype=np.float32)
+        self.logits_pos = 0
         self.script_pos = 0
         self.sampling = (0.0, 0.95, 20, 0.0, 0)
         self.vision_loaded = False
@@ -127,6 +128,7 @@ class _MockEngineState:
         self.last_mm_vis_hash = ""
 
     def _compute_next(self) -> int:
+        self.logits_pos = self.pos
         self.logits.fill(-20.0)
         if self.parent.logits_hook is not None:
             tok = self.parent.logits_hook(self, self.logits)
@@ -276,6 +278,7 @@ class MockQwen4CDll:
             if st is None:
                 return qnat.STATUS_ERR_INVALID_ARG
             st.pos = 0
+            st.logits_pos = 0
             st.fed.clear()
             st.cancelled = False
             st.script_pos = 0
@@ -385,6 +388,9 @@ class MockQwen4CDll:
             if int(vocab_size) != st.vocab_size or not out_ptr:
                 self._set_err(b"vocab_size mismatch")
                 return qnat.STATUS_ERR_INVALID_ARG
+            if st.pos == 0 or st.logits_pos != st.pos:
+                self._set_err(b"Frontier logits are unavailable at the current position. Run a forward pass first.")
+                return qnat.STATUS_ERR_UNSUPPORTED
             C.memmove(out_ptr, st.logits.ctypes.data, st.vocab_size * 4)
             return qnat.STATUS_OK
 
@@ -495,6 +501,8 @@ class MockQwen4CDll:
                 return qnat.STATUS_ERR_UNSUPPORTED
             if new_pos < 0 or new_pos > st.pos:
                 return qnat.STATUS_ERR_INVALID_ARG
+            if new_pos < st.pos:
+                st.logits_pos = 0
             st.fed = st.fed[: int(new_pos)]
             st.pos = int(new_pos)
             return qnat.STATUS_OK

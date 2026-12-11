@@ -25,7 +25,7 @@ from yasakani.qwen4_conv_cache import Qwen4ConvCache  # noqa: E402
 from tests.test_qwen4_pkg import MockQwen4CDll  # noqa: E402
 
 _MAGIC = b"YQ4S"
-_HDR = struct.Struct("<4sIQIi")       # magic, version, instance id, n ids, crc32 of the ids
+_HDR = struct.Struct("<4sIQIi?")      # magic, version, instance id, n ids, crc32 of the ids, logits valid
 
 
 def _next_of(fed: List[int]) -> int:
@@ -36,6 +36,7 @@ def _next_of(fed: List[int]) -> int:
 
 def _hook(st: Any, logits: np.ndarray) -> int:
     tok = _next_of(st.fed)
+    logits[0] = -0.0
     logits[tok] = 12.0
     return tok
 
@@ -67,7 +68,8 @@ class StateMockDll(MockQwen4CDll):
 
         def blob_of(st: Any) -> bytes:
             ids = np.asarray(st.fed, dtype=np.int32).tobytes()
-            return _HDR.pack(_MAGIC, 1, self.instance_id, len(st.fed), zlib.crc32(ids) - (1 << 31)) + ids
+            return _HDR.pack(_MAGIC, 1, self.instance_id, len(st.fed), zlib.crc32(ids) - (1 << 31),
+                             st.logits_pos == st.pos) + ids
 
         def _bytes(h: int, out_n: Any) -> int:
             self.stats["state_bytes"] += 1
@@ -107,7 +109,7 @@ class StateMockDll(MockQwen4CDll):
             if len(raw) < _HDR.size:
                 self._set_err(b"short state blob")
                 return qnat.STATUS_ERR_FORMAT
-            magic, ver, inst, n_ids, crc = _HDR.unpack_from(raw)
+            magic, ver, inst, n_ids, crc, logits_valid = _HDR.unpack_from(raw)
             ids = raw[_HDR.size:]
             if (magic != _MAGIC or ver != 1 or inst != self.instance_id or len(ids) != 4 * n_ids
                     or zlib.crc32(ids) - (1 << 31) != crc or n_ids > st.max_ctx):
@@ -119,8 +121,9 @@ class StateMockDll(MockQwen4CDll):
                 return int(self.fail_restore_code)
             st.fed = np.frombuffer(ids, dtype=np.int32).astype(int).tolist()
             st.pos = len(st.fed)
-            st.logits.fill(-20.0)
-            st.logits[_next_of(st.fed)] = 12.0
+            st.logits_pos = 0
+            if logits_valid:
+                st._compute_next()
             return qnat.STATUS_OK
 
         def _pinned(nbytes: int, out_p: Any) -> int:
@@ -163,24 +166,64 @@ GRAIN = 256
 
 # ---- engine level: yskn_q4_state_* -----------------------------------------------------------------------------------
 class TestQwen4EngineState(unittest.TestCase):
+    def assertLogitsUnavailable(self, eng):
+        with self.assertRaisesRegex(qnat.Qwen4Error, "Frontier logits are unavailable") as cm:
+            eng.get_logits()
+        self.assertEqual(cm.exception.status, qnat.STATUS_ERR_UNSUPPORTED)
+
     def test_library_reports_the_state_entries(self):
         self.assertTrue(qnat.Qwen4NativeLib(cdll=StateMockDll()).supports_state)
         self.assertFalse(qnat.Qwen4NativeLib(cdll=StateMockDll(support_state=False)).supports_state)
 
     def test_save_overwrite_restore_continues_as_if_never_left(self):
         mock = StateMockDll()
-        with _engine(mock) as eng:
-            eng.prefill(A)
+        with _engine(mock, draft_mode=qnat.DRAFT_DFLASH2) as eng:
+            nxt = eng.prefill(A)
+            emitted, _, accepted, _ = eng.step_draft(nxt, max_draft=3)
+            self.assertGreater(accepted, 0)
+            fed = list(eng.fed_ids)
+            saved_bits = eng.get_logits().view(np.uint32)
             buf = eng.host_buffer(eng.state_bytes())
             n = eng.save_state(buf)
-            last = eng._last_pred
             eng.reset()
-            eng.prefill(B + B)
-            eng.restore_state(buf, n, A, last)
-            self.assertEqual(eng.position(), len(A))
-            self.assertEqual(eng.fed_ids, tuple(A))
-            self.assertEqual(int(np.argmax(eng.get_logits())), _alone(A))
-            self.assertEqual(eng.step(99), _alone(A + [99]))
+            eng.step_draft(eng.prefill(B), max_draft=3)
+            self.assertEqual(eng.position(), len(fed))
+            eng.restore_state(buf, n, fed, emitted[-1])
+            self.assertEqual(eng.position(), len(fed))
+            self.assertEqual(eng.fed_ids, tuple(fed))
+            np.testing.assert_array_equal(eng.get_logits().view(np.uint32), saved_bits)
+            self.assertEqual(eng.step(99), _alone(fed + [99]))
+            buf.free()
+
+    def test_reset_and_truncate_invalidate_until_forward(self):
+        with _engine(StateMockDll()) as eng:
+            self.assertLogitsUnavailable(eng)
+            eng.prefill(A)
+            before = eng.get_logits()
+            self.assertTrue(eng.truncate(len(A)))
+            np.testing.assert_array_equal(eng.get_logits(), before)
+            self.assertTrue(eng.truncate(len(A) - 1))
+            self.assertLogitsUnavailable(eng)
+            self.assertTrue(eng.truncate(len(A) - 1))
+            self.assertLogitsUnavailable(eng)
+            self.assertEqual(eng.position(), len(A) - 1)
+            self.assertEqual(int(np.argmax(eng.step_logits(A[-1]))), _alone(A))
+            eng.reset()
+            self.assertLogitsUnavailable(eng)
+            self.assertEqual(int(np.argmax(eng.prefill_logits(B))), _alone(B))
+
+    def test_state_saved_after_truncate_restores_unavailable_logits(self):
+        with _engine(StateMockDll()) as eng:
+            eng.prefill(A)
+            prefix = A[:-1]
+            self.assertTrue(eng.truncate(len(prefix)))
+            buf = eng.host_buffer(eng.state_bytes())
+            n = eng.save_state(buf)
+            eng.prefill(B)
+            eng.restore_state(buf, n, prefix, None)
+            self.assertLogitsUnavailable(eng)
+            emitted, _, _, _ = eng.step_draft(A[-1])
+            self.assertEqual(int(np.argmax(eng.get_logits())), emitted[-1])
             buf.free()
 
     def test_a_damaged_blob_is_refused_and_the_live_state_kept(self):
@@ -191,11 +234,13 @@ class TestQwen4EngineState(unittest.TestCase):
             n = eng.save_state(buf)
             eng.reset()
             eng.prefill(B)
+            before = eng.get_logits()
             C.memset(buf.ptr.value + n - 1, 0x55, 1)          # one byte of the payload
             with self.assertRaises(qnat.Qwen4Error):
                 eng.restore_state(buf, n, A, None)
             self.assertEqual(eng.fed_ids, tuple(B))
             self.assertEqual(eng.position(), len(B))
+            np.testing.assert_array_equal(eng.get_logits(), before)
             self.assertEqual(eng.step(7), _alone(B + [7]))
 
     def test_a_restore_that_fails_part_way_leaves_the_engine_empty(self):
@@ -209,6 +254,7 @@ class TestQwen4EngineState(unittest.TestCase):
                 eng.restore_state(buf, n, A, None)
             self.assertEqual(eng.fed_ids, ())
             self.assertEqual(eng.position(), 0)
+            self.assertLogitsUnavailable(eng)
 
     def test_host_buffer_is_pinned_when_the_library_can(self):
         mock = StateMockDll()
@@ -233,6 +279,17 @@ class TestQwen4ConvCache(unittest.TestCase):
         cache = Qwen4ConvCache(limit, min_tokens=min_tokens, grain=GRAIN)
         eng.attach_conv_cache(cache)
         return eng, cache
+
+    def test_exact_restore_without_logits_refeeds_last_token(self):
+        eng, cache = self._cached_engine(StateMockDll())
+        with eng:
+            eng.prefill(A)
+            prefix = A[:-1]
+            self.assertTrue(eng.truncate(len(prefix)))
+            eng.read_prompt(B)
+            self.assertIsNotNone(cache.find(prefix))
+            self.assertEqual(eng.read_prompt(prefix), (_alone(prefix), len(prefix) - 1))
+            self.assertEqual(int(np.argmax(eng.get_logits())), _alone(prefix))
 
     def test_off_by_default_read_prompt_unchanged(self):
         mock = StateMockDll(support_truncate=False)

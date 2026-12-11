@@ -78,6 +78,10 @@ except ImportError:
 class Qwen4Error(_BaseError):
     """Engine or C ABI error raised by the Qwen4 native runtime."""
 
+    def __init__(self, message: str, *, status: Optional[int] = None):
+        super().__init__(message)
+        self.status = status
+
 
 # ---- Constants matching qwen4_capi.h --------------------------------------------------------------------------------
 ABI_VERSION = 1
@@ -941,7 +945,7 @@ class Qwen4Engine:
         if rc != STATUS_OK:
             detail = self.lib.last_error()
             msg = f"{op} failed (code {rc})" + (f": {detail}" if detail else "")
-            raise Qwen4Error(msg)
+            raise Qwen4Error(msg, status=rc)
 
     def _reset_after_error(self) -> None:
         """Reset both native C++ state and Python mirror after a failed/cancelled multi-chunk operation."""
@@ -1598,8 +1602,9 @@ class Qwen4Engine:
 
     def restore_state(self, buf: Qwen4HostBuffer, n: int, tokens: Sequence[int], last_pred: Optional[int]) -> None:
         """Put back a conversation saved by :meth:`save_state` (``n`` bytes of ``buf``; ``tokens``: its tokens), as if it had
-        never left.  A blob the engine refuses (another load, damaged, other settings) leaves the conversation held now as it
-        was; a failure part way leaves the engine empty.  Both raise :class:`Qwen4Error`."""
+        never left. Pass ``None`` for ``last_pred`` if the saved state had no prediction.
+        A blob the engine refuses (another load, damaged, other settings) leaves the conversation held now as it
+        was. A failure part way leaves the engine empty. Both raise :class:`Qwen4Error`."""
         with self._lock:
             self._need_open()
             rc = int(self._f["yskn_q4_state_restore"](self._handle, buf.ptr, C.c_uint64(int(n))))
@@ -1623,7 +1628,16 @@ class Qwen4Engine:
         k = len(cand.tokens)
         if k == len(ids):
             if self._last_pred is None or (self._suppress_set and int(self._last_pred) in self._suppress_set):
-                lg = self.get_logits(copy=False)
+                try:
+                    lg = self.get_logits(copy=False)
+                except Qwen4Error as ex:
+                    if ex.status != STATUS_ERR_UNSUPPORTED:
+                        raise
+                    k -= 1
+                    if not self.truncate(k):
+                        self.reset()
+                        k = 0
+                    return self.prefill(ids[k:]), k
                 self._last_pred = int(np.argmax(lg))
             cache.stats["exact_hits"] += 1
             return int(self._last_pred), k
@@ -1634,7 +1648,7 @@ class Qwen4Engine:
 
         Returns True when the prefix up to ``pos`` was preserved in place, or False (leaving live
         ``_fed_ids`` intact instead of wiping the session cache!) when ``yskn_q4_truncate`` is
-        unavailable or unsupported.
+        unavailable or unsupported. Moving to an earlier position invalidates the logits.
         """
         target = max(0, int(pos))
         with self._lock:
@@ -1649,13 +1663,14 @@ class Qwen4Engine:
                 if rc == STATUS_OK:
                     del self._fed_ids[target:]
                     self._last_pred = None
-                    if hasattr(self, "_last_logits"):
-                        setattr(self, "_last_logits", None)
                     return True
             return False
 
     def get_logits(self, *, copy: bool = True) -> np.ndarray:
-        """Retrieve FP32 logits ``[vocab_size]`` for the most recent prefill/step."""
+        """Retrieve FP32 logits ``[vocab_size]`` for the current frontier.
+
+        Raises :class:`Qwen4Error` with ``STATUS_ERR_UNSUPPORTED`` when the state has no logits.
+        """
         with self._lock:
             self._need_open()
             rc = int(self._f["yskn_q4_get_logits"](self._handle, _f32_ptr(self._logits_buf), int(self.vocab_size)))
@@ -1711,13 +1726,9 @@ class Qwen4Engine:
                     cache_saved_current = True
 
             # Case 3: Shorter common prefix — try optional native snapshot rollback (`yskn_q4_truncate`)
-            if target_pos > 0 and "yskn_q4_truncate" in self._f:
-                rc = int(self._f["yskn_q4_truncate"](self._handle, int(target_pos)))
-                if rc == STATUS_OK:
-                    self._fed_ids = self._fed_ids[:target_pos]
-                    self._last_pred = None
-                    nxt = self.prefill(ids[target_pos:])
-                    return nxt, target_pos
+            if target_pos > 0 and self.truncate(target_pos):
+                nxt = self.prefill(ids[target_pos:])
+                return nxt, target_pos
 
             # Case 4: Full reset + fresh prefill (with the conversation cache: save the conversation held now and continue a
             # saved one when there is one for this prompt)
