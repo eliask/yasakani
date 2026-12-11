@@ -327,6 +327,16 @@ if(YSKN_WITH_QWEN4)
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
     RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin
   )
+  if(NOT YSKN_HIP)
+    add_executable(test_q4_logit_readout EXCLUDE_FROM_ALL src/qwen4/tests/test_q4_logit_readout.cu)
+    set_target_properties(test_q4_logit_readout PROPERTIES CUDA_ARCHITECTURES OFF)
+    target_compile_options(test_q4_logit_readout PRIVATE ${YSKN_Q4_GENCODE_FLAGS})
+    target_link_libraries(test_q4_logit_readout PRIVATE q4_core)
+
+    add_executable(test_q4_logit_readout_args EXCLUDE_FROM_ALL src/qwen4/tests/test_q4_logit_readout_args.cpp)
+    target_include_directories(test_q4_logit_readout_args PRIVATE src/qwen4 include)
+    target_link_libraries(test_q4_logit_readout_args PRIVATE yskn_qwen4 CUDA::toolkit)
+  endif()
   if(YSKN_HIP)
     target_include_directories(yskn_qwen4 BEFORE PRIVATE src/hip/compat)
     target_include_directories(yskn_qwen4 PRIVATE "${ROCM_ROOT}/include")
