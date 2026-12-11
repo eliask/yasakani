@@ -46,6 +46,7 @@ typedef struct {                                          /* a stream slot */
 typedef struct yskn_engine {
     int max_ctx, pos, draft;
     atomic_int cancel;
+    int cancel_prepared;
     int32_t *hist; int nhist;
     int32_t *snap; int nsnap;
     int opts[64];
@@ -237,6 +238,17 @@ EXPORT int yskn_set_suppress(yskn_engine *e, const int32_t *ids, int n) {
 EXPORT int stub_suppress_count(yskn_engine *e) { return e->suppress_n; }
 EXPORT const char *yskn_last_error(void) { return g_err; }
 EXPORT int yskn_cancel(yskn_engine *e) { atomic_store(&e->cancel, 1); return 0; }
+EXPORT int yskn_prepare_cancel(yskn_engine *e) { atomic_store(&e->cancel, 0); e->cancel_prepared = 1; return 0; }
+static void begin_cancelable_call(yskn_engine *e) {
+    if (!e->cancel_prepared) atomic_store(&e->cancel, 0);
+    e->cancel_prepared = 0;
+}
+static int interrupt_prefill(yskn_engine *e) {
+    yskn_reset(e);
+    e->nsnap = 0;
+    set_err("stub: prefill cancelled");
+    return -2;  /* YSKN_PREFILL_INTERRUPTED */
+}
 EXPORT int yskn_set_opt(yskn_engine *e, int key, int value) {
 #ifdef STUB_WIDE
     if (key == 38) { if (value < 0 || value > 7) { set_err("set_opt 38: widths of copy passes must be 0..7"); return 1; } e->wmask = e->wallowed ? value : 0; }
@@ -249,8 +261,9 @@ EXPORT int yskn_load_bdraft(yskn_engine *e, const char *path) {
     e->draft = 1; return 0;
 }
 EXPORT int yskn_prefill(yskn_engine *e, const int32_t *ids, int n, int32_t *first) {   /* as the engine: from the current position */
-    (void)ids; ms_gate(e); e->live_ok = 0;
+    (void)ids; begin_cancelable_call(e); ms_gate(e); e->live_ok = 0;
     if (n < 1 || e->pos + n > e->max_ctx) { set_err("prefill: context overflow"); return 1; }
+    if (atomic_load(&e->cancel)) return interrupt_prefill(e);
     e->pos += n; *first = 1000; g_prefill_calls++; if (n > g_prefill_max) g_prefill_max = n; return 0;
 }
 EXPORT int stub_prefill_max(void) { return g_prefill_max; }
@@ -321,7 +334,7 @@ static int lcp(const int32_t *a, int na, const int32_t *b, int nb) { int i = 0; 
 EXPORT int yskn_spec_generate(yskn_engine *e, const int32_t *prompt, int n_prompt, int n_gen, const int32_t *cfg, int n_cfg,
                               int32_t *out, double *stats, double *times_ms) {
     g_err[0] = 0;
-    atomic_store(&e->cancel, 0);
+    begin_cancelable_call(e);
     g_calls++; g_last_n_prompt = n_prompt;
     if (n_cfg != 41 && n_cfg != 44 && n_cfg != 46 && n_cfg != 47 && n_cfg != 49) { set_err("spec_generate: bad config length"); return 1; }
     memset(g_last_cfg, 0, sizeof g_last_cfg); memcpy(g_last_cfg, cfg, sizeof(int32_t) * n_cfg); g_last_n_cfg = n_cfg;
@@ -331,6 +344,7 @@ EXPORT int yskn_spec_generate(yskn_engine *e, const int32_t *prompt, int n_promp
     int eos1 = cfg[20], eos2 = cfg[21];
     int snap_on = n_cfg >= 44 ? cfg[42] : 0, snap_tok = n_cfg >= 44 ? cfg[43] : -1;
     int frontier = n_cfg >= 47 ? cfg[46] : 0;
+    if (!frontier && atomic_load(&e->cancel)) return interrupt_prefill(e);
 
     /* prompt reuse: live state, snapshot, or fresh */
     int mode = 0, cached = 0;

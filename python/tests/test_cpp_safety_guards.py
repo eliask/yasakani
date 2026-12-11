@@ -34,6 +34,7 @@ MS_GATE_EXEMPT = {
     "yskn_position",
     "yskn_last_error",
     "yskn_build_info",
+    "yskn_prepare_cancel",
     "yskn_cancel",
     "yskn_kv_format",
     "yskn_edit_stats",
@@ -52,6 +53,7 @@ MS_GATE_EXEMPT = {
 
 NO_CUDA_HANDLE_FNS = {
     "yskn_position",
+    "yskn_prepare_cancel",
     "yskn_cancel",
     "yskn_kv_format",
     "yskn_edit_stats",

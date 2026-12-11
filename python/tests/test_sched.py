@@ -18,7 +18,7 @@ import numpy as np
 
 from tests import support
 from yasakani import sched as S
-from yasakani._native import YasakaniError
+from yasakani._native import PrefillInterrupted, YasakaniError
 from yasakani.engine import CONTEXT_MARGIN, Sampling
 from yasakani.runtime import EOS_IDS
 from yasakani.sched import QueueFull, ScheduledEngine, Scheduler, Stage
@@ -1207,6 +1207,80 @@ class SchedTests(unittest.TestCase):
         with self.assertRaisesRegex(YasakaniError, "failed earlier"):
             s.submit(Stage([1], 5))
 
+    def test_disconnect_before_native_entry(self):
+        s = self.sched(2)
+        first = Stage([11, 12], 8, None, GREEDY)
+        following = Stage([21, 22], 8, None, GREEDY)
+        self.ref.set_sampling(GREEDY)
+        expected = self.ref.generate(following.prompt, following.max_new, stop_ids=None).ids
+        # Exercise both sides of Python's cancellation preparation through the ctypes binding.
+        for key in ("yskn_prepare_cancel", "yskn_spec_generate", "yskn_prefill"):
+            with self.subTest(key=key):
+                entered, proceed = threading.Event(), threading.Event()
+                fn = self.e._f[key]
+
+                def barrier(*args):
+                    entered.set()
+                    if not proceed.wait(5):
+                        raise RuntimeError("before-entry barrier timed out")
+                    return fn(*args)
+
+                with mock.patch.dict(self.e._f, {key: barrier}):
+                    logits = key == "yskn_prefill"
+                    t = s.submit(Stage(first.prompt, 0, kind="logits_prefill") if logits else first)
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        if key == "yskn_prepare_cancel":
+                            # The cancellation marks the ticket even while the engine lock is held.
+                            cancel = threading.Thread(target=t.cancel)
+                            cancel.start()
+                            wait_for(lambda: t.cancelled, timeout=5)
+                        else:
+                            t.cancel()
+                    finally:
+                        proceed.set()
+                    if key == "yskn_prepare_cancel":
+                        cancel.join(5)
+                        self.assertFalse(cancel.is_alive())
+                    if logits:
+                        with self.assertRaisesRegex(YasakaniError, "^request cancelled$"):
+                            drain(t, timeout=5)
+                    else:
+                        r = drain(t, timeout=5)
+                        self.assertEqual((r.finish, r.ids), ("cancelled", []))
+                    self.assertIsNone(s._carrier)
+                    self.assertEqual(self.e.position(), 0)
+                    self.assertEqual(drain(s.submit(following), timeout=5).ids, expected)
+                    self.assertIsNone(s.error)
+
+    def test_arrival_before_native_entry(self):
+        s = self.sched(2)
+        a = Stage([11, 12], 20, None, GREEDY)
+        b = Stage([21, 22], 12, None, GREEDY)
+        self.ref.set_sampling(GREEDY)
+        expected = [self.ref.generate(st.prompt, st.max_new, stop_ids=None).ids for st in (a, b)]
+        reached, release = threading.Event(), threading.Event()
+        fn = self.e._f["yskn_spec_generate"]
+
+        def barrier(*args):
+            reached.set()
+            if not release.wait(5):
+                raise RuntimeError("before-entry barrier timed out")
+            return fn(*args)
+
+        with mock.patch.dict(self.e._f, {"yskn_spec_generate": barrier}), mock.patch.object(
+            self.e, "cancel", wraps=self.e.cancel
+        ) as cancel:
+            first = s.submit(a)
+            try:
+                self.assertTrue(reached.wait(5))
+                second = s.submit(b)
+                cancel.assert_not_called()
+            finally:
+                release.set()
+            self.assertEqual([drain(t, timeout=5).ids for t in (first, second)], expected)
+        self.assertIsNone(s.error)
+
     def test_refused_settings(self):
         pack = support.make_pack(Path(self.tmp.name), "kv8")
         from unittest import mock
@@ -1514,7 +1588,8 @@ class _FakeSlotEngine:
 
     def __init__(self, *, max_ctx: int = 4096, default_stop_ids=(77,), context_margin: int = 16,
                  read_speed_profile=None, full_sampling: bool = True, pass_delay_s: float = 0.002,
-                 prefill_hook=None, step_hook=None, step_error_at: int = 0):
+                 prefill_hook=None, step_hook=None, step_error_at: int = 0,
+                 generate_prefill_hook=None, first_token_hook=None):
         from types import SimpleNamespace
         self.max_ctx = int(max_ctx)
         self.ms_drafter = False
@@ -1532,6 +1607,8 @@ class _FakeSlotEngine:
         self._cancelled = False
         self._pass_delay_s = float(pass_delay_s)
         self._prefill_hook = prefill_hook
+        self._generate_prefill_hook = generate_prefill_hook
+        self._first_token_hook = first_token_hook
         self._step_hook = step_hook
         self._step_error_at = int(step_error_at)
         self._carrier_seq: list = []
@@ -1548,6 +1625,8 @@ class _FakeSlotEngine:
         self.logits_threads: list = []
         self.prefill_calls = 0
         self.step_calls = 0
+        self.cancel_calls = 0
+        self.reset_calls = 0
 
     def normalize_sampling(self, s: Sampling) -> Sampling:
         return s.normalized_full() if self._full_sampling else s.normalized()
@@ -1618,10 +1697,16 @@ class _FakeSlotEngine:
             raise ValueError("prompt does not fit")
         return max(0, min(int(max_new) - 1, room))
 
-    def generate(self, prompt, max_new, *, stop_ids=None, on_tokens=None, spec=None, poll_s=0.001, frontier=False):
+    def generate(self, prompt, max_new, *, stop_ids=None, on_tokens=None, spec=None, poll_s=0.001, frontier=False,
+                 cancel_requested=None):
         from yasakani.engine import GenResult
-        self._cancelled = False
+        self._cancelled = bool(cancel_requested and cancel_requested())
         seq = [int(x) for x in prompt]
+        if not frontier:
+            if self._generate_prefill_hook is not None:
+                self._carrier_seq = seq[:1]
+                self._generate_prefill_hook(prompt)
+            self._check_prefill_cancel()
         stops = set(self.resolve_stop_pair(stop_ids))
         out = []
         limit = self.plan(len(seq), max_new) + 1
@@ -1632,6 +1717,8 @@ class _FakeSlotEngine:
             out.append(nxt)
             if on_tokens is not None:
                 on_tokens(np.asarray(out, dtype=np.int32))
+            if len(out) == 1 and self._first_token_hook is not None:
+                self._first_token_hook(prompt)
             if nxt in stops:
                 self._carrier_seq = seq
                 self._carrier_smp = self.sampling
@@ -1649,10 +1736,17 @@ class _FakeSlotEngine:
                          snap_mode=0, passes=len(out), prefill_ms=0.5, gen_ms=1.0)
 
     def cancel(self) -> None:
+        self.cancel_calls += 1
         self._cancelled = True
 
     def reset(self) -> None:
+        self.reset_calls += 1
         self._carrier_seq = []
+
+    def _check_prefill_cancel(self):
+        if self._cancelled:
+            self.reset()
+            raise PrefillInterrupted("stub: prefill cancelled")
 
     def visual_input(self, **kw):
         from contextlib import contextmanager
@@ -1668,17 +1762,20 @@ class _FakeSlotEngine:
                 self.visual_exited += 1
         return _cm()
 
-    def prefill_logits(self, ids, *, reset: bool = True) -> np.ndarray:
+    def prefill_logits(self, ids, *, reset: bool = True, cancel_requested=None) -> np.ndarray:
+        self._cancelled = bool(cancel_requested and cancel_requested())
         self.prefill_calls += 1
         self.logits_threads.append(threading.current_thread().name)
         if self._prefill_hook is not None:
             self._prefill_hook(ids, reset)
+        self._check_prefill_cancel()
         self._logits_step_n = 0
         self._logits_buf.fill(0.0)
         self._logits_buf[int(ids[-1]) % len(self._logits_buf)] = 7.5
         return self._logits_buf
 
-    def step_logits(self, token_id: int) -> np.ndarray:
+    def step_logits(self, token_id: int, *, cancel_requested=None) -> np.ndarray:
+        self._cancelled = bool(cancel_requested and cancel_requested())
         self.step_calls += 1
         self._logits_step_n += 1
         self.logits_threads.append(threading.current_thread().name)
@@ -1686,9 +1783,164 @@ class _FakeSlotEngine:
             self._step_hook(token_id, self._logits_step_n)
         if self._step_error_at and self._logits_step_n == self._step_error_at:
             raise RuntimeError("injected step_logits failure")
+        self._check_prefill_cancel()
         self._logits_buf.fill(0.0)
         self._logits_buf[(int(token_id) + self._logits_step_n) % len(self._logits_buf)] = 9.25
         return self._logits_buf
+
+
+class PrefillCancellationTests(unittest.TestCase):
+    def gate(self):
+        reached, release = threading.Event(), threading.Event()
+
+        def wait():
+            reached.set()
+            if not release.wait(5):
+                raise RuntimeError("prefill cancellation barrier timed out")
+
+        return reached, release, wait
+
+    def scheduler(self, **engine_options):
+        engine = _FakeSlotEngine(pass_delay_s=0, **engine_options)
+        sched = Scheduler(engine, 2, back_to_one=False)
+        self.addCleanup(sched.close)
+        return engine, sched
+
+    def serial(self, stage):
+        engine = _FakeSlotEngine(pass_delay_s=0)
+        engine.set_sampling(stage.sampling or Sampling())
+        return engine.generate(stage.prompt, stage.max_new, stop_ids=stage.stop_ids).ids
+
+    def assert_completed(self, sched, ticket, stage):
+        result = drain(ticket, timeout=5)
+        self.assertEqual((result.finish, result.ids), ("length", self.serial(stage)))
+        self.assertIsNone(sched.error)
+        self.assertTrue(sched._thread.is_alive())
+        return result
+
+    def test_arrival_or_disconnect_during_prefill(self):
+        a = Stage([11, 12], 20, None, GREEDY)
+        b = Stage([21, 22], 12, None, GREEDY)
+        for disconnect in (False, True):
+            with self.subTest(disconnect=disconnect):
+                reached, release, wait = self.gate()
+                engine, sched = self.scheduler(generate_prefill_hook=lambda ids: wait() if ids == a.prompt else None)
+                self.addCleanup(release.set)
+                first = sched.submit(a)
+                self.assertTrue(reached.wait(5))
+                queued = sched.submit(Stage([31], 4))
+                queued.cancel()
+                second = sched.submit(b)
+                self.assertEqual(engine.cancel_calls, 0)
+                if disconnect:
+                    first.cancel()
+                release.set()
+                queued_result = drain(queued, timeout=5)
+                self.assertEqual((queued_result.finish, queued_result.ids), ("cancelled", []))
+                if disconnect:
+                    result = drain(first, timeout=5)
+                    self.assertEqual((result.finish, result.ids), ("cancelled", []))
+                else:
+                    self.assertEqual(self.assert_completed(sched, first, a).stats["moves"], 1)
+                self.assert_completed(sched, second, b)
+                self.assertEqual(engine.reset_calls, int(disconnect))
+
+    def test_disconnect_during_one_token_admission_preserves_occupied_slot(self):
+        first_reached, first_release, first_wait = self.gate()
+        second_reached, second_release, second_wait = self.gate()
+        a = Stage([11, 12], 20, None, GREEDY)
+        b = Stage([21, 22], 12, None, GREEDY)
+        c = Stage([31, 32], 12, None, GREEDY)
+        waits = {11: first_wait, 21: second_wait}
+
+        def prefill(ids):
+            if ids[0] in waits:
+                waits[ids[0]]()
+
+        engine, sched = self.scheduler(generate_prefill_hook=prefill)
+        self.addCleanup(first_release.set)
+        self.addCleanup(second_release.set)
+        first = sched.submit(a)
+        self.assertTrue(first_reached.wait(5))
+        second = sched.submit(b)
+        first_release.set()
+        self.assertTrue(second_reached.wait(5))
+        self.assertTrue(any(slot.stream is not None and slot.stream.ticket is first for slot in sched._slots))
+        third = sched.submit(c)
+        second.cancel()
+        second_release.set()
+        result = drain(second, timeout=5)
+        self.assertEqual((result.finish, result.ids), ("cancelled", []))
+        self.assertEqual(engine.reset_calls, 1)
+        self.assert_completed(sched, first, a)
+        self.assert_completed(sched, third, c)
+
+    def test_arrival_or_disconnect_after_first_token(self):
+        a = Stage([11, 12], 20, None, GREEDY)
+        b = Stage([21, 22], 12, None, GREEDY)
+        for disconnect in (False, True):
+            with self.subTest(disconnect=disconnect):
+                reached, release, wait = self.gate()
+                engine, sched = self.scheduler(first_token_hook=lambda ids: wait() if ids[0] == a.prompt[0] else None)
+                self.addCleanup(release.set)
+                first = sched.submit(a)
+                self.assertTrue(reached.wait(5))
+                expected = self.serial(a)
+                self.assertEqual(first.q.get(timeout=5), ("ids", expected[:1]))
+                second = sched.submit(b)
+                self.assertEqual(engine.cancel_calls, 0)
+                if disconnect:
+                    first.cancel()
+                release.set()
+                if disconnect:
+                    result = drain(first, timeout=5)
+                    self.assertEqual((result.finish, result.ids), ("cancelled", expected[:1]))
+                else:
+                    self.assertEqual(self.assert_completed(sched, first, a).stats["moves"], 1)
+                self.assert_completed(sched, second, b)
+                self.assertEqual(engine.reset_calls, 0)
+
+    def test_logits_prefill_disconnect_releases_exclusive_carrier(self):
+        reached, release, wait = self.gate()
+        engine, sched = self.scheduler(prefill_hook=lambda ids, reset: wait() if not reset else None)
+        self.addCleanup(release.set)
+        owner = ScheduledEngine(sched)
+        owner.prefill_logits([11, 12])
+        first = sched.submit(Stage([13, 14], 0, affinity=owner, kind="logits_prefill", reset=False, later=True))
+        self.assertTrue(reached.wait(5))
+        b = Stage([21, 22], 12, None, GREEDY)
+        second = sched.submit(b)
+        first.cancel()
+        release.set()
+        with self.assertRaisesRegex(YasakaniError, "^request cancelled$"):
+            drain(first, timeout=5)
+        self.assertEqual(engine.reset_calls, 1)
+        self.assert_completed(sched, second, b)
+        self.assertIsNone(sched._excl)
+
+    def test_device_failure_is_fatal_even_with_pending_disconnect(self):
+        for logits in (False, True):
+            with self.subTest(logits=logits):
+                reached, release, wait = self.gate()
+
+                def failure(*args):
+                    wait()
+                    raise YasakaniError("prefill cleanup: device failure")
+
+                _, sched = self.scheduler(generate_prefill_hook=failure, prefill_hook=failure)
+                self.addCleanup(release.set)
+                a = Stage([11], 12, kind="logits_prefill" if logits else "gen")
+                first = sched.submit(a)
+                self.assertTrue(reached.wait(5))
+                second = sched.submit(Stage([21], 12))
+                first.cancel()
+                release.set()
+                for ticket in (first, second):
+                    with self.assertRaisesRegex(YasakaniError, "the engine failed: prefill cleanup: device failure"):
+                        drain(ticket, timeout=5)
+                self.assertEqual(sched.status()["state"], "error")
+                with self.assertRaisesRegex(YasakaniError, "failed earlier"):
+                    sched.submit(Stage([31], 12))
 
 
 class SlotProtocolAndExclusiveLogitsTests(unittest.TestCase):
@@ -1839,7 +2091,7 @@ class SlotProtocolAndExclusiveLogitsTests(unittest.TestCase):
                 se.step_logits(5)
         self.assertIsNone(sched._excl)
         self.assertFalse(sched._excl_logits)
-        self.assertGreaterEqual(eng.live_drop_calls, 1)
+        self.assertEqual(eng.reset_calls, 1)
 
         # 2) Mid-step exception does not crash scheduler or leak _excl
         eng2 = _FakeSlotEngine(pass_delay_s=0.0, step_error_at=2)

@@ -19,12 +19,19 @@ extern "C" {
 YSKNCUDA_API int yskn_repack_warp_to_frag(const uint32_t* d_words, uint32_t* d_frag, int rows, int seqs, int wps, void* cuda_stream);
 YSKNCUDA_API int yskn_repack_warp_to_frag_host(const uint32_t* h_words, uint32_t* h_frag, int rows, int seqs, int wps);
 typedef struct yskn_engine yskn_engine;
+
+/* The prefill stopped before publishing a prediction and its carrier was reset. */
+enum { YSKN_PREFILL_INTERRUPTED = -2 };
  
 YSKN_API yskn_engine* yskn_open(const char* yskn_path, int max_ctx, int device, int flags);
 YSKN_API yskn_engine* yskn_open_tp(const char* yskn_path, int max_ctx, const int32_t* devices, int n_devices, int flags);
 YSKN_API void          yskn_close(yskn_engine* e);
 YSKN_API int           yskn_reset(yskn_engine* e);                                        
 YSKN_API int           yskn_prefill(yskn_engine* e, const int32_t* ids, int n, int32_t* first_pred);  
+/* Prepare the next prefill (including row variants) or spec_generate for cancellation before it enters the library.
+   Call from the serialized engine caller before another thread may cancel that operation. */
+YSKN_API int           yskn_prepare_cancel(yskn_engine* e);
+YSKN_API int           yskn_cancel(yskn_engine* e);
 
 
 YSKN_API int           yskn_set_visual(yskn_engine* e, const uint16_t* features, const int32_t* slots, int n_image,

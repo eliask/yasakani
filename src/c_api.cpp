@@ -17,6 +17,7 @@ namespace yskn { extern std::atomic<int> g_specx_cancel; }
 static thread_local std::string g_err;
 struct yskn_engine {
   yskn::Engine35* q = nullptr; yskn::EngineGemma4* g4 = nullptr; std::atomic<int> cancel{0}; int dev = -1;
+  bool cancel_prepared = false;
   std::atomic<int64_t> edit_stats[3]{};
 };
 // The CUDA current device belongs to the host thread, and callers use other threads than the one that opened the engine (the
@@ -30,11 +31,28 @@ static void on_gpu(const yskn_engine* e) {
   const cudaError_t r = cudaSetDevice(e->dev);
   if (r != cudaSuccess) throw std::runtime_error("cannot make CUDA device " + std::to_string(e->dev) + " current on this thread (" + cudaGetErrorString(r) + ")");
 }
-#define YSKN_TRY(body) try { on_gpu(e); body; return 0; } catch (const std::exception& ex) { g_err = ex.what(); return -1; }
+#define YSKN_TRY(body) try { on_gpu(e); body; return 0; } \
+  catch (const yskn::core::PrefillInterrupted& ex) { g_err = ex.what(); return YSKN_PREFILL_INTERRUPTED; } \
+  catch (const std::exception& ex) { g_err = ex.what(); return -1; }
 // No-op guard placeholder kept for source-level safety-guard tests (Inkling-2 now runs in standalone yskn_inkling2).
 #define YSKN_NO_INK2(name)
 // An engine that carries multi-stream passes finishes their pending work before it runs anything for its own sequence.
 static void ms_gate(yskn_engine* e) { if (e && e->q) e->q->ms_gate(); }
+static void clear_cancel(yskn_engine* e) {
+  e->cancel.store(0, std::memory_order_relaxed);
+  if (e->q) e->q->clear_cancel();
+  if (e->g4) e->g4->clear_cancel();
+}
+extern "C" int yskn_prepare_cancel(yskn_engine* e) {
+  if (!e) return -1;
+  clear_cancel(e);
+  e->cancel_prepared = true;
+  return 0;
+}
+static void begin_cancelable_call(yskn_engine* e) {
+  if (!e->cancel_prepared) clear_cancel(e);
+  e->cancel_prepared = false;
+}
 extern "C" yskn_engine* yskn_open(const char* path, int max_ctx, int device, int flags) {
   try { if (!path) throw std::runtime_error("yskn_open: null path");
     yskn::select_gpu(device); std::string arch; { yskn::Container c; c.open(path); arch = c.model.arch; }
@@ -64,7 +82,7 @@ extern "C" yskn_engine* yskn_open_tp(const char* path, int max_ctx, const int32_
 }
 extern "C" void yskn_close(yskn_engine* e) { if (e) { try { on_gpu(e); } catch (const std::exception&) {} delete e->q; delete e->g4; delete e; } }
 extern "C" int yskn_reset(yskn_engine* e) { YSKN_TRY(ms_gate(e); if (e->q) e->q->reset(); else if (e->g4) e->g4->reset(); else throw std::runtime_error("reset: unsupported engine")) }
-extern "C" int yskn_prefill(yskn_engine* e, const int32_t* ids, int n, int32_t* first) { YSKN_TRY(ms_gate(e); if (e->q) { e->q->clear_cancel(); *first = e->q->prefill(ids, n); } else if (e->g4) { e->g4->clear_cancel(); *first = e->g4->prefill(ids, n); } else throw std::runtime_error("prefill: unsupported engine")) }
+extern "C" int yskn_prefill(yskn_engine* e, const int32_t* ids, int n, int32_t* first) { YSKN_TRY(begin_cancelable_call(e); ms_gate(e); if (e->q) *first = e->q->prefill(ids, n); else if (e->g4) *first = e->g4->prefill(ids, n); else throw std::runtime_error("prefill: unsupported engine")) }
 extern "C" int yskn_decode(yskn_engine* e, int32_t* out, int steps) { YSKN_TRY(ms_gate(e); if (e->q) e->q->decode(out, steps); else if (e->g4) e->g4->decode(out, steps); else throw std::runtime_error("decode: unsupported engine")) }
 extern "C" int yskn_nll(yskn_engine* e, const int32_t* ids, int n, float* out) { YSKN_TRY(ms_gate(e); if (e->q) e->q->nll(ids, n, out); else if (e->g4) e->g4->nll(ids, n, out); else throw std::runtime_error("nll: unsupported engine")) }
 extern "C" int yskn_logits(yskn_engine* e, float* out) { YSKN_TRY(ms_gate(e); if (e->q) e->q->logits(out); else if (e->g4) e->g4->logits(out); else throw std::runtime_error("logits: unsupported engine")) }
@@ -84,7 +102,7 @@ extern "C"  int yskn_debug_hidden(yskn_engine* e, const int32_t* ids, int n, int
 extern "C" int yskn_verify(yskn_engine* e, const int32_t* ids, int M, int use_graph, int32_t* out_argmax, int32_t* top_ids, float* top_vals) { YSKN_TRY(ms_gate(e); if (e->q) e->q->verify(ids, M, use_graph, out_argmax, top_ids, top_vals); else if (e->g4) e->g4->verify(ids, M, use_graph, out_argmax, top_ids, top_vals); else throw std::runtime_error("verify: unsupported engine")) }
 extern "C" int yskn_verify_nll(yskn_engine* e, const int32_t* ids, const int32_t* targets, int M, int use_graph, int32_t* out_argmax, float* out_nll) { YSKN_TRY(ms_gate(e); if (e->q) e->q->verify(ids, M, use_graph, out_argmax, nullptr, nullptr, targets, out_nll); else if (e->g4) e->g4->verify(ids, M, use_graph, out_argmax, nullptr, nullptr, targets, out_nll); else throw std::runtime_error("verify_nll: unsupported engine")) }
 extern "C" int yskn_commit(yskn_engine* e, int n_accept) { YSKN_TRY(YSKN_NO_INK2("commit") ms_gate(e); if (e->q) e->q->commit(n_accept); else if (e->g4) e->g4->commit(n_accept); else throw std::runtime_error("commit: unsupported engine")) }
-extern "C" int yskn_prefill_rows(yskn_engine* e, const int32_t* ids, int n, int32_t* first, int32_t* out_argmax, int32_t* top_ids, float* top_vals) { YSKN_TRY(ms_gate(e); if (e->q) { e->q->clear_cancel(); *first = e->q->prefill_rows(ids, n, out_argmax, top_ids, top_vals); } else if (e->g4) { e->g4->clear_cancel(); *first = e->g4->prefill_rows(ids, n, out_argmax, top_ids, top_vals); } else throw std::runtime_error("prefill_rows: unsupported engine")) }
+extern "C" int yskn_prefill_rows(yskn_engine* e, const int32_t* ids, int n, int32_t* first, int32_t* out_argmax, int32_t* top_ids, float* top_vals) { YSKN_TRY(begin_cancelable_call(e); ms_gate(e); if (e->q) *first = e->q->prefill_rows(ids, n, out_argmax, top_ids, top_vals); else if (e->g4) *first = e->g4->prefill_rows(ids, n, out_argmax, top_ids, top_vals); else throw std::runtime_error("prefill_rows: unsupported engine")) }
 extern "C" int yskn_hidden_rows(yskn_engine* e, int n, float* out) { YSKN_TRY(ms_gate(e); if (e->q) e->q->hidden_rows(n, out); else if (e->g4) e->g4->hidden_rows(n, out); else throw std::runtime_error("hidden_rows: unsupported engine")) }
 extern "C" int yskn_logits_rows(yskn_engine* e, int row0, int n, float* out) { YSKN_TRY(ms_gate(e); if (e->q) e->q->logits_rows(row0, n, out); else if (e->g4) e->g4->logits_rows(row0, n, out); else throw std::runtime_error("logits_rows: unsupported engine")) }
 // Test-only exports (a build with -DYSKN_TEST_EXPORTS): pass timing and the exact-sum wide GEMV check.
@@ -95,12 +113,12 @@ extern "C" int yskn_logits_rows(yskn_engine* e, int row0, int n, float* out) { Y
 #endif
 #if defined(YSKN_TEST_EXPORTS)
 extern "C" YSKN_TEST_API int yskn_test_prompt_rows(yskn_engine* e, const int32_t* ids, int n, int32_t* first, int32_t* predictions, int32_t* top_ids, float* top_vals) {
-  YSKN_TRY(if (!e->q) throw std::runtime_error("prompt row check needs 27B"); ms_gate(e); e->q->clear_cancel();
+  YSKN_TRY(begin_cancelable_call(e); if (!e->q) throw std::runtime_error("prompt row check needs 27B"); ms_gate(e);
            *first = e->q->prefill_prompt_rows(ids, n, e->q->prefill_chunk(), predictions, top_ids, top_vals))
 }
 extern "C" YSKN_TEST_API int yskn_test_sparse_prompt_rows(yskn_engine* e, const int32_t* ids, int n, int32_t* first, int32_t* predictions, int32_t* top_ids,
                                                        float* top_vals, const uint8_t* keep) {
-  YSKN_TRY(if (!e->q) throw std::runtime_error("prompt row check needs 27B"); ms_gate(e); e->q->clear_cancel();
+  YSKN_TRY(begin_cancelable_call(e); if (!e->q) throw std::runtime_error("prompt row check needs 27B"); ms_gate(e);
            *first = e->q->prefill_prompt_rows(ids, n, e->q->prefill_chunk(), predictions, top_ids, top_vals, keep))
 }
 #endif
@@ -115,8 +133,9 @@ extern "C" YSKN_TEST_API int yskn_edit_stats(yskn_engine* e, int64_t* out) {
 extern "C" int yskn_spec_generate(yskn_engine* e, const int32_t* prompt, int n_prompt, int n_gen, const int32_t* cfg, int n_cfg, int32_t* out_ids, double* stats, double* times_ms) {
   try {
     on_gpu(e);
+    begin_cancelable_call(e);
     if (n_cfg < 12) throw std::runtime_error("spec_generate: need at least 12 config values");
-    ms_gate(e); e->cancel.store(0, std::memory_order_relaxed); if (e->q) e->q->clear_cancel(); if (e->g4) e->g4->clear_cancel();                                   
+    ms_gate(e);
     yskn::SpecxConfig c; c.cancel = &e->cancel; c.gamma = cfg[0]; c.use_d0 = cfg[1]; c.use_d1 = cfg[2]; c.d0_nmin = cfg[3]; c.d0_nmax = cfg[4]; c.d0_priority_n = cfg[5];
     c.extend = cfg[6]; c.d1_rejected = cfg[7]; c.auto_gamma = cfg[8]; c.use_graph = cfg[9]; c.use_d3 = cfg[10]; c.d3_steps = cfg[11];
     if (n_cfg > 12) c.d1_bigram = cfg[12]; if (n_cfg > 13) c.d1_static = cfg[13]; if (n_cfg > 14) c.d3_extend = cfg[14]; if (n_cfg > 15) c.d3_lazy = cfg[15]; if (n_cfg > 16) c.d3_gate = cfg[16];
@@ -169,7 +188,8 @@ extern "C" int yskn_spec_generate(yskn_engine* e, const int32_t* prompt, int n_p
                       if (c.snap) { const auto& s = y.seq(); e->g4->snap_note(s.data(), (int)s.size() - 1, s.back()); } }
     else throw std::runtime_error("spec_generate: unsupported engine");
     return 0;
-  } catch (const std::exception& ex) { g_err = ex.what(); return -1; }
+  } catch (const yskn::core::PrefillInterrupted& ex) { g_err = ex.what(); return YSKN_PREFILL_INTERRUPTED; }
+    catch (const std::exception& ex) { g_err = ex.what(); return -1; }
 }
 
 
@@ -228,7 +248,7 @@ extern "C" YSKN_API int yskn_hist_dump(yskn_engine* e, int layer, uint16_t* out,
 extern "C" YSKN_API int yskn_load_bdraft(yskn_engine* e, const char* path) { YSKN_TRY(ms_gate(e); if (e->q) e->q->load_bdraft(path); else if (e->g4) e->g4->load_bdraft(path); else throw std::runtime_error("bdraft: qwen3_5 or gemma4 engine only")) }
 extern "C" YSKN_API int yskn_bdraft_ctx(yskn_engine* e, int row0, int n, int pos0) { YSKN_TRY(ms_gate(e); if (e->q) e->q->bdraft_ctx(row0, n, pos0); else if (e->g4) e->g4->bdraft_ctx(row0, n, pos0); else throw std::runtime_error("bdraft: qwen3_5 or gemma4 engine only")) }
 extern "C" YSKN_API int yskn_prefill_rows_k20(yskn_engine* e, const int32_t* ids, int n, int32_t* out_first, int32_t* out_argmax, int32_t* k20_ids, float* k20_vals) {
-  YSKN_TRY(if (!e->q) throw std::runtime_error("prefill_rows_k20: qwen3_5 engine only"); ms_gate(e); e->q->clear_cancel(); *out_first = e->q->prefill_rows_k20(ids, n, out_argmax, k20_ids, k20_vals)) }
+  YSKN_TRY(begin_cancelable_call(e); if (!e->q) throw std::runtime_error("prefill_rows_k20: qwen3_5 engine only"); ms_gate(e); *out_first = e->q->prefill_rows_k20(ids, n, out_argmax, k20_ids, k20_vals)) }
 extern "C" YSKN_API int yskn_bdraft_step(yskn_engine* e, int n_ctx, int pos_ctx, int draft, int use_graph) { YSKN_TRY(ms_gate(e); if (e->q) e->q->bdraft_step(n_ctx, pos_ctx, draft, use_graph); else if (e->g4) e->g4->bdraft_step(n_ctx, pos_ctx, draft, use_graph); else throw std::runtime_error("bdraft: qwen3_5 or gemma4 engine only")) }
 extern "C" YSKN_API int yskn_bdraft_draft(yskn_engine* e, int use_graph, int32_t* drafts) { YSKN_TRY(ms_gate(e); if (e->q) { e->q->bdraft_draft(use_graph); if (drafts) e->q->bdraft_out(drafts); } else if (e->g4) { e->g4->bdraft_draft(use_graph); if (drafts) e->g4->bdraft_out(drafts); } else throw std::runtime_error("bdraft: qwen3_5 or gemma4 engine only")) }
 extern "C" YSKN_API int yskn_bdraft_cands(yskn_engine* e, int32_t* ids, float* vals) { int n = 0; YSKN_TRY(ms_gate(e); if (e->q) n = e->q->bdraft_cands(ids, vals); else if (e->g4) n = e->g4->bdraft_cands(ids, vals); else throw std::runtime_error("bdraft: qwen3_5 or gemma4 engine only")); return n; }

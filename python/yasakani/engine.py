@@ -15,7 +15,7 @@ from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ._native import NativeLib, YasakaniError
+from ._native import PREFILL_INTERRUPTED, NativeLib, PrefillInterrupted, YasakaniError
 from .runtime import (DEFAULT_SPEC, EOS_IDS, N_STATS, STAT_INDEX, STATE_FIELDS, VOCAB_SIZE, ModelPack, RuntimeProfile, spec_array)
 
 # engine option keys (yskn_set_opt)
@@ -283,6 +283,7 @@ class Engine:
         self.lib = lib or NativeLib(dll)
         self._f = self.lib.fn
         self._lock = threading.RLock()
+        self._cancel_lock = threading.RLock()
         self._cancelled = False
         self._busy = False
         if pack.is_hf_inkling2 and not _runtime_mod().lib_has_hf_inkling2(self.lib):
@@ -320,10 +321,11 @@ class Engine:
     # ---- plumbing --------------------------------------------------------------------------------------------------------------
     def _check(self, rc: int) -> None:
         if rc != 0:
-            raise YasakaniError(self.lib.last_error() or "engine call failed (code %d)" % rc)
+            error = PrefillInterrupted if rc == PREFILL_INTERRUPTED else YasakaniError
+            raise error(self.lib.last_error() or "engine call failed (code %d)" % rc)
 
     def close(self) -> None:
-        with self._lock:
+        with self._lock, self._cancel_lock:
             if getattr(self, "_e", None):
                 self._f["yskn_close"](self._e)
                 self._e = None
@@ -358,10 +360,19 @@ class Engine:
             return out[:n.value].copy()
 
     def cancel(self) -> None:
-        """Ask a running generation to stop at its next pass boundary (the state stays valid)."""
-        if self._e:
-            self._cancelled = True
-            self._f["yskn_cancel"](self._e)
+        """Stop prefill at a cancellation check or decode at its next pass boundary."""
+        with self._cancel_lock:
+            if self._e:
+                self._cancelled = True
+                self._f["yskn_cancel"](self._e)
+
+    def _prepare_cancel(self, cancel_requested: Optional[Callable[[], bool]]) -> None:
+        with self._cancel_lock:
+            self._check(self._f["yskn_prepare_cancel"](self._e))
+            self._cancelled = False
+            # A request cancelled while Python was preparing the call still owns this signal.
+            if cancel_requested is not None and cancel_requested():
+                self.cancel()
 
     # ---- sampling --------------------------------------------------------------------------------------------------------------
     @property
@@ -527,7 +538,8 @@ class Engine:
 
     def generate(self, prompt: Sequence[int], max_new: int, *, stop_ids: Optional[Sequence[int]] = EOS_IDS,
                  on_tokens: Optional[Callable[[np.ndarray], None]] = None, spec: Optional[Dict[str, int]] = None,
-                 poll_s: float = 0.001, frontier: bool = False) -> GenResult:
+                 poll_s: float = 0.001, frontier: bool = False,
+                 cancel_requested: Optional[Callable[[], bool]] = None) -> GenResult:
         """Generate up to ``max_new`` ids (the first one comes from the prompt pass).  ``on_tokens(ids)`` is called on the calling
         thread with all ids produced so far whenever new ones are committed.  If it raises, the generation is cancelled and the
         exception is re-raised after the engine has stopped.  ``stop_ids=None`` ignores stop ids (always runs to ``max_new``); the
@@ -560,23 +572,22 @@ class Engine:
         out = np.full(n_gen + 1, -1, np.int32)
         st = np.zeros(N_STATS, np.float64)
         tm = np.zeros(2, np.float64)
-        box: Dict[str, object] = {}
+        native_error: Optional[BaseException] = None
         with self._lock:
             self._need_open()
-            self._cancelled = False
+            self._prepare_cancel(cancel_requested)
             self._busy = True
             e = self._e
             fn = self._f["yskn_spec_generate"]
 
             def work():
+                nonlocal native_error
                 try:
-                    rc = fn(e, prompt_arr.ctypes.data, len(prompt_arr), n_gen, cfa.ctypes.data, len(cfa), out.ctypes.data,
-                            st.ctypes.data, tm.ctypes.data)
-                    box["rc"] = rc
-                    if rc != 0:
-                        box["err"] = self.lib.last_error()          # thread-local in the engine: read it here
+                    # Check the status here because the diagnostic belongs to the native calling thread.
+                    self._check(fn(e, prompt_arr.ctypes.data, len(prompt_arr), n_gen, cfa.ctypes.data, len(cfa), out.ctypes.data,
+                                   st.ctypes.data, tm.ctypes.data))
                 except BaseException as ex:                          # noqa: BLE001
-                    box["exc"] = ex
+                    native_error = ex
 
             th = threading.Thread(target=work, name="yasakani-generate", daemon=True)
             th.start()
@@ -605,12 +616,11 @@ class Engine:
             finally:
                 th.join()
                 self._busy = False
+            cancelled = self._cancelled
             if failure is not None:
                 raise failure
-        if "exc" in box:
-            raise box["exc"]                                       # type: ignore[misc]
-        if box.get("rc") != 0:
-            raise YasakaniError(str(box.get("err") or "engine call failed"))
+        if native_error is not None:
+            raise native_error
         if st[STAT_INDEX["wide_passes"]] > 0:                      # 0.1.7: how often the copy loop found wide passes slower than 16 rows
             self._wide_passes_seen += int(st[STAT_INDEX["wide_passes"]])
             self._wide_backoffs += int(st[STAT_INDEX["wide_backoffs"]])
@@ -620,7 +630,7 @@ class Engine:
         gen = min(produced + 1, len(out))
         ids = [int(x) for x in out[:gen]]
         stopped = int(st[STAT_INDEX["eos"]]) == 1
-        finish = "stop" if stopped else ("cancelled" if self._cancelled else "length")
+        finish = "stop" if stopped else ("cancelled" if cancelled else "length")
         stats = {k: float(st[i]) for k, i in STAT_INDEX.items()}
         return GenResult(ids=ids, finish=finish, prompt_tokens=len(prompt_arr), cached_tokens=int(st[STAT_INDEX["cached_tokens"]]),
                          snap_mode=int(st[STAT_INDEX["snap_mode"]]), passes=int(st[STAT_INDEX["passes"]]),
@@ -961,7 +971,8 @@ class Engine:
     def supports_logits(self) -> bool:
         return "yskn_prefill" in self._f and "yskn_logits" in self._f
 
-    def prefill_logits(self, ids: Sequence[int], *, reset: bool = True) -> np.ndarray:
+    def prefill_logits(self, ids: Sequence[int], *, reset: bool = True,
+                       cancel_requested: Optional[Callable[[], bool]] = None) -> np.ndarray:
         """Prefill ``ids`` (optionally resetting state first) and return next-token float32 logits."""
         a = np.ascontiguousarray(np.asarray(ids, dtype=np.int32))
         if a.size < 1:
@@ -975,15 +986,15 @@ class Engine:
         with self._lock:
             self._need_open()
             if reset:
-                self._cancelled = False
                 self._check(self._f["yskn_reset"](self._e))
+            self._prepare_cancel(cancel_requested)
             self._check(self._f["yskn_prefill"](self._e, a.ctypes.data, int(a.size), C.byref(first)))
             self._check(self._f["yskn_logits"](self._e, out.ctypes.data))
         return out[:vocab]
 
-    def step_logits(self, token_id: int) -> np.ndarray:
+    def step_logits(self, token_id: int, *, cancel_requested: Optional[Callable[[], bool]] = None) -> np.ndarray:
         """Advance state by one token id and return next-token float32 logits."""
-        return self.prefill_logits([int(token_id)], reset=False)
+        return self.prefill_logits([int(token_id)], reset=False, cancel_requested=cancel_requested)
 
     def read_prompt(self, ids: Sequence[int], chunk: int | None = None) -> int:
         """Read ``ids`` from a fresh state (nothing generated); returns the predicted next id.  For the checks of widecheck.

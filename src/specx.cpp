@@ -151,6 +151,7 @@ template <class Eng> int SpecxT<Eng>::prefill(const int32_t* ids, int n) {
       return -1;
     } else throw std::runtime_error("specx: the frontier form is for the qwen3_5 engine");
   }
+  e_.check_prefill_cancel("prefill");
   constexpr bool is_bdr_eng = is_bdr_eng_v<Eng>;
   if constexpr (is_bdr_eng) {
     if (c_.snap) {
@@ -248,6 +249,7 @@ template <class Eng> int SpecxT<Eng>::prefill(const int32_t* ids, int n) {
     }
   indexed_ = 0; for (auto& m : ng_) m.clear(); recent_.clear(); stats = SpecxStats{};
   stats.sh_mode = mode; stats.sh_start = start; stats.sh_lcp = lcp; stats.sh_slots = nslots; stats.sh_saved = saved; stats.ms_snap = ms_snap;
+  e_.check_prefill_cancel("prefill");
   return first;
 }
 template <class Eng> void SpecxT<Eng>::generate(int n_tokens, int32_t* out) {

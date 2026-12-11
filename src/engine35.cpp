@@ -1024,23 +1024,30 @@ Engine35::~Engine35() {
   cudaEventDestroy(ev_v_); cudaEventDestroy(ev_rp_); cudaStreamDestroy(st2_);
   cudaStreamSynchronize(st3_); cudaEventDestroy(ev_g_); cudaEventDestroy(ev_pf_); cudaStreamDestroy(st3_);
 }
+static void check_state_cuda(cudaError_t status, const char* where) {
+  if (status != cudaSuccess) throw std::runtime_error(std::string(where) + ": " + cudaGetErrorString(status));
+}
+
 void Engine35::reset() {
-  cancel_.clear();
   replay_fence();
-  snap_drop(); ++sh_epoch_;
+  snap_drop(); live_drop(); ++sh_epoch_;
   fa2_sc_layer_ = -1; fa2_sc_rot_end_ = 0;                                           
   pos_ = 0; last_M_ = 0; pre_committed_ = false; launch_set_int(d_pos_, 0, st_);
-  if (xsm_) { cudaMemsetAsync(part_, 0, part_floats_ * 4, st_);          
-              cudaMemsetAsync(head_.part, 0, (size_t)head_.dev.n_workers * HM_ * head_.dev.N * 4, st_); }
-  for (Q35Layer& Y : L_) if (!Y.full) { cudaMemsetAsync(Y.S, 0, (size_t)ngv_ * Q35_GD * Q35_GD * 4, st_); cudaMemsetAsync(Y.hist, 0, (size_t)3 * conv_dim_ * 2, st_); }
+  check_state_cuda(cudaGetLastError(), "Engine35::reset");
+  auto zero = [&](void* dst, size_t bytes) {
+    check_state_cuda(cudaMemsetAsync(dst, 0, bytes, st_), "Engine35::reset");
+  };
+  if (xsm_) { zero(part_, part_floats_ * 4);
+              zero(head_.part, (size_t)head_.dev.n_workers * HM_ * head_.dev.N * 4); }
+  for (Q35Layer& Y : L_) if (!Y.full) { zero(Y.S, (size_t)ngv_ * Q35_GD * Q35_GD * 4); zero(Y.hist, (size_t)3 * conv_dim_ * 2); }
   for (auto& passL : loop_L_) for (Q35Layer& E : passL) if (!E.full) {
-    cudaMemsetAsync(E.S, 0, (size_t)ngv_ * Q35_GD * Q35_GD * 4, st_);
-    cudaMemsetAsync(E.hist, 0, (size_t)3 * conv_dim_ * 2, st_);
+    zero(E.S, (size_t)ngv_ * Q35_GD * Q35_GD * 4);
+    zero(E.hist, (size_t)3 * conv_dim_ * 2);
   }
-  if (loop_.on && loop_.d_think_state) cudaMemsetAsync(loop_.d_think_state, 0, 4, st_);
-  if (mtp_.on) cudaMemsetAsync(mtp_.pend, 0, (size_t)H_ * 2, st_);   
+  if (loop_.on && loop_.d_think_state) zero(loop_.d_think_state, 4);
+  if (mtp_.on) zero(mtp_.pend, (size_t)H_ * 2);
   if (peer_) { DevGuard g(peer_->dev_id_); peer_->reset(); }
-  cudaStreamSynchronize(st_);
+  check_state_cuda(cudaStreamSynchronize(st_), "Engine35::reset");
 }
 void Engine35::gemv(std::initializer_list<DevTensor*> ts, int M) { gemv(ts, M, false); }
 void Engine35::gemv(std::initializer_list<DevTensor*> ts, int M, bool normed, const GemvLaunch* fin) {
@@ -1430,25 +1437,18 @@ void Engine35::steer_clear() noexcept {
   }
 }
 void Engine35::abort_prefill_cancelled(const char* where) {
-  if (nb_st_) (void)cudaStreamSynchronize(nb_st_);
-  (void)cudaStreamSynchronize(st_);
+  auto drain = [](Engine35& e) {
+    check_state_cuda(cudaGetLastError(), "Engine35 prefill cleanup");
+    for (auto stream : {e.st_, e.st2_, e.st3_, e.nb_st_, e.st_tp_d2h_, e.st_tp_h2d_})
+      if (stream) check_state_cuda(cudaStreamSynchronize(stream), "Engine35 prefill cleanup");
+  };
+  drain(*this);
   if (peer_) {
     DevGuard g(peer_->dev_id_);
-    (void)cudaStreamSynchronize(peer_->st_);
-    peer_->live_drop();
-    peer_->last_M_ = 0;
-    peer_->pre_committed_ = false;
-    ++peer_->sh_epoch_;
-    launch_set_int(peer_->d_pos_, peer_->pos_, peer_->st_);
-    (void)cudaStreamSynchronize(peer_->st_);
+    drain(*peer_);
   }
-  live_drop();
-  last_M_ = 0;
-  pre_committed_ = false;
-  ++sh_epoch_;
-  launch_set_int(d_pos_, pos_, st_);
-  (void)cudaStreamSynchronize(st_);
-  throw std::runtime_error(std::string("Engine35::") + where + " cancelled");
+  reset();
+  throw core::PrefillInterrupted(std::string("Engine35::") + where + " cancelled");
 }
 void Engine35::gemv_res(DevTensor& src, int M, const uint16_t* w, const int8_t* sg_in, uint16_t* xn_out, const float* lora_add) {
   const bool G = !(kskip_ & 16), S = !(kskip_ & 32);
@@ -3466,8 +3466,12 @@ void Engine35::ms_flush() {
   ms_open_ = false; ms_dtoks_ = false;
   std::vector<int> v; for (int s = 0; s < (int)ms_pend_.size(); ++s) if (ms_pend_[(size_t)s].n > 0) v.push_back(s);
   if (!v.empty()) ms_settle(v);
-  cudaStreamSynchronize(st_);
-  for (Engine35* e : ms_eng_) { launch_set_int(e->d_pos_, e->pos_, e->st_); cudaStreamSynchronize(e->st_); }
+  check_state_cuda(cudaStreamSynchronize(st_), "Engine35::ms_flush");
+  for (Engine35* e : ms_eng_) {
+    launch_set_int(e->d_pos_, e->pos_, e->st_);
+    check_state_cuda(cudaGetLastError(), "Engine35::ms_flush");
+    check_state_cuda(cudaStreamSynchronize(e->st_), "Engine35::ms_flush");
+  }
 }
 // The settings the multi-stream pass is built for.  0 = all of them; else a code (the reason is written to *why):
 //   1 16-bit KV, 2 8-bit KV (KV5 off), 3 image input on, 4 built-in draft head, 5 attention settings, 6 exact-sum GEMV off,
@@ -3803,6 +3807,7 @@ void Engine35::upload_rows(const int32_t* ids, int M, const int32_t* targets) {
 }
 int Engine35::prefill(const int32_t* ids,int n) {
   if (n<1 || pos_+n>max_ctx_) throw std::runtime_error("prefill: context overflow");
+  check_prefill_cancel("prefill");
   if(!loop_.on && layer_rows_>0 && n>=1024 && !mtp_.on && !visual_on_ && xsm_ && !xsm_part_ && atx_ && !kskip_ && layer_prepare())
     return prefill_vsp(ids,n);
   return prefill_chunks(ids,n);
@@ -4055,12 +4060,12 @@ int Engine35::prefill_vsp(const int32_t* ids, int n, int32_t* prediction, int32_
     const int per = top_ids ? PM_ : std::min(PM_, ((nsc + nsub - 1) / nsub + 63) / 64 * 64);
     const int ns_chk = (nsc + per - 1) / per;
     const int tail_m = nsc - (ns_chk - 1) * per;
-    cudaStreamSynchronize(st_);
+    check_state_cuda(cudaStreamSynchronize(st_), "Engine35::prefill_vsp");
     check_prefill_cancel("prefill_vsp");
     if (cudaMemcpy(tc_ids_, ids + r0, (size_t)nsc * 4, cudaMemcpyHostToDevice) != cudaSuccess) throw std::runtime_error("prefill_vsp: id upload");
     if (peer_) {
       DevGuard g(peer_->dev_id_);
-      cudaStreamSynchronize(peer_->st_);
+      check_state_cuda(cudaStreamSynchronize(peer_->st_), "Engine35::prefill_vsp peer");
       if (cudaMemcpy(peer_->tc_ids_, ids + r0, (size_t)nsc * 4, cudaMemcpyHostToDevice) != cudaSuccess) throw std::runtime_error("prefill_vsp: peer id upload");
     }
     const bool nb_go = (tp_size_ == 1) && !(gdn_mode == 2 && wy_w_) && ovl_ && nb_rows_ >= per && kskip_ == 0 && per > 64 && tail_m >= 64 && nsub >= 2 && pmix_big_;
@@ -4228,18 +4233,20 @@ int Engine35::prefill_vsp(const int32_t* ids, int n, int32_t* prediction, int32_
   }
   if(TW){dctx_q_=tc_dq_;dctx_a_=tc_da_;bdraft_ctx(0,TW,pos0+n-TW);dctx_q_=nullptr;dctx_a_=nullptr;}
   cudaMemcpyAsync(h_pin_ + PIN_AM, d_next8_ + last_m - 1, 4, cudaMemcpyDeviceToHost, st_);
-  cudaStreamSynchronize(st_);
+  check_state_cuda(cudaStreamSynchronize(st_), "Engine35::prefill_vsp");
   check_prefill_cancel("prefill_vsp");
   const int next = h_pin_[PIN_AM];
-  h_pin_[PIN_IDS] = next; cudaMemcpyAsync(d_toks_, h_pin_ + PIN_IDS, 4, cudaMemcpyHostToDevice, st_); launch_set_int(d_pos_, pos_, st_); cudaStreamSynchronize(st_);
+  h_pin_[PIN_IDS] = next; cudaMemcpyAsync(d_toks_, h_pin_ + PIN_IDS, 4, cudaMemcpyHostToDevice, st_); launch_set_int(d_pos_, pos_, st_);
+  check_state_cuda(cudaStreamSynchronize(st_), "Engine35::prefill_vsp");
   if (peer_) {
     DevGuard g(peer_->dev_id_);
     peer_->pos_ = pos_;
     cudaMemcpyAsync(peer_->d_toks_, h_pin_ + PIN_IDS, 4, cudaMemcpyHostToDevice, peer_->st_);
     launch_set_int(peer_->d_pos_, pos_, peer_->st_);
-    cudaStreamSynchronize(peer_->st_);
+    check_state_cuda(cudaStreamSynchronize(peer_->st_), "Engine35::prefill_vsp peer");
   }
   const cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) throw std::runtime_error(std::string("prefill_vsp: ") + cudaGetErrorString(e));
+  check_prefill_cancel("prefill_vsp");
   last_M_ = 0; pre_committed_ = false;
   return next;
 }
@@ -4316,20 +4323,22 @@ int Engine35::prefill_chunks(const int32_t* ids, int n) {
     if (mtp_.on) mtp_catchup(M);
     if (bdr_.on) bdraft_ctx(0, M, pos_);                               
     if (last) cudaMemcpyAsync(h_pin_ + PIN_AM, d_next8_ + M - 1, 4, cudaMemcpyDeviceToHost, st_);
-    cudaStreamSynchronize(st_);                                          
+    check_state_cuda(cudaStreamSynchronize(st_), "Engine35::prefill");
     pos_ += M; done += M;
     check_prefill_cancel("prefill");
   }
   const int next = h_pin_[PIN_AM];
-  h_pin_[PIN_IDS] = next; cudaMemcpyAsync(d_toks_, h_pin_ + PIN_IDS, 4, cudaMemcpyHostToDevice, st_); launch_set_int(d_pos_, pos_, st_); cudaStreamSynchronize(st_);
+  h_pin_[PIN_IDS] = next; cudaMemcpyAsync(d_toks_, h_pin_ + PIN_IDS, 4, cudaMemcpyHostToDevice, st_); launch_set_int(d_pos_, pos_, st_);
+  check_state_cuda(cudaStreamSynchronize(st_), "Engine35::prefill");
   if (peer_) {
     DevGuard g(peer_->dev_id_);
     peer_->pos_ = pos_;
     cudaMemcpyAsync(peer_->d_toks_, h_pin_ + PIN_IDS, 4, cudaMemcpyHostToDevice, peer_->st_);
     launch_set_int(peer_->d_pos_, pos_, peer_->st_);
-    cudaStreamSynchronize(peer_->st_);
+    check_state_cuda(cudaStreamSynchronize(peer_->st_), "Engine35::prefill peer");
   }
   const cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) throw std::runtime_error(std::string("prefill: ") + cudaGetErrorString(e));
+  check_prefill_cancel("prefill");
   last_M_ = 0; pre_committed_ = false;
   return next;
 }
@@ -4349,7 +4358,7 @@ int Engine35::prefill_rows_k20(const int32_t* ids, int n, int32_t* out_argmax, i
     if (mtp_.on) mtp_catchup(M);
     if (bdr_.on) bdraft_ctx(0, M, pos_);
     cudaMemcpyAsync(h_pin_ + PIN_AM, d_next8_, (size_t)M * 4, cudaMemcpyDeviceToHost, st_);
-    cudaStreamSynchronize(st_);
+    check_state_cuda(cudaStreamSynchronize(st_), "Engine35::prefill_rows_k20");
     pos_ += M; done += M;
     check_prefill_cancel("prefill_rows_k20");
     if (out_argmax) std::memcpy(out_argmax + (done - M), h_pin_ + PIN_AM, (size_t)M * 4);
@@ -4357,15 +4366,17 @@ int Engine35::prefill_rows_k20(const int32_t* ids, int n, int32_t* out_argmax, i
     cudaMemcpy(k20_vals + (size_t)(done - M) * Q35_SMP_K, d_k20v_, (size_t)M * Q35_SMP_K * 4, cudaMemcpyDeviceToHost);
     next = h_pin_[PIN_AM + M - 1];
   }
-  h_pin_[PIN_IDS] = next; cudaMemcpyAsync(d_toks_, h_pin_ + PIN_IDS, 4, cudaMemcpyHostToDevice, st_); launch_set_int(d_pos_, pos_, st_); cudaStreamSynchronize(st_);
+  h_pin_[PIN_IDS] = next; cudaMemcpyAsync(d_toks_, h_pin_ + PIN_IDS, 4, cudaMemcpyHostToDevice, st_); launch_set_int(d_pos_, pos_, st_);
+  check_state_cuda(cudaStreamSynchronize(st_), "Engine35::prefill_rows_k20");
   if (peer_) {
     DevGuard g(peer_->dev_id_);
     peer_->pos_ = pos_;
     cudaMemcpyAsync(peer_->d_toks_, h_pin_ + PIN_IDS, 4, cudaMemcpyHostToDevice, peer_->st_);
     launch_set_int(peer_->d_pos_, pos_, peer_->st_);
-    cudaStreamSynchronize(peer_->st_);
+    check_state_cuda(cudaStreamSynchronize(peer_->st_), "Engine35::prefill_rows_k20 peer");
   }
   const cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) throw std::runtime_error(std::string("prefill_rows_k20: ") + cudaGetErrorString(e));
+  check_prefill_cancel("prefill_rows_k20");
   last_M_ = 0; pre_committed_ = false;
   return next;
 }
@@ -4383,7 +4394,7 @@ int Engine35::prefill_rows(const int32_t* ids, int n, int32_t* out_argmax, int32
     cudaMemcpyAsync(h_pin_ + PIN_AM, d_next8_, (size_t)M * 4, cudaMemcpyDeviceToHost, st_);
     cudaMemcpyAsync(h_pin_ + PIN_TI, top_idx_, (size_t)M * 32, cudaMemcpyDeviceToHost, st_);
     cudaMemcpyAsync(h_pinf_ + PINF_TV, top_val_, (size_t)M * 32, cudaMemcpyDeviceToHost, st_);
-    cudaStreamSynchronize(st_);
+    check_state_cuda(cudaStreamSynchronize(st_), "Engine35::prefill_rows");
     pos_ += M; done += M;
     check_prefill_cancel("prefill_rows");
     if (out_argmax) std::memcpy(out_argmax + (done - M), h_pin_ + PIN_AM, (size_t)M * 4);
@@ -4391,15 +4402,17 @@ int Engine35::prefill_rows(const int32_t* ids, int n, int32_t* out_argmax, int32
     if (top_vals) std::memcpy(top_vals + (size_t)(done - M) * 8, h_pinf_ + PINF_TV, (size_t)M * 32);
     next = h_pin_[PIN_AM + M - 1];
   }
-  h_pin_[PIN_IDS] = next; cudaMemcpyAsync(d_toks_, h_pin_ + PIN_IDS, 4, cudaMemcpyHostToDevice, st_); launch_set_int(d_pos_, pos_, st_); cudaStreamSynchronize(st_);
+  h_pin_[PIN_IDS] = next; cudaMemcpyAsync(d_toks_, h_pin_ + PIN_IDS, 4, cudaMemcpyHostToDevice, st_); launch_set_int(d_pos_, pos_, st_);
+  check_state_cuda(cudaStreamSynchronize(st_), "Engine35::prefill_rows");
   if (peer_) {
     DevGuard g(peer_->dev_id_);
     peer_->pos_ = pos_;
     cudaMemcpyAsync(peer_->d_toks_, h_pin_ + PIN_IDS, 4, cudaMemcpyHostToDevice, peer_->st_);
     launch_set_int(peer_->d_pos_, pos_, peer_->st_);
-    cudaStreamSynchronize(peer_->st_);
+    check_state_cuda(cudaStreamSynchronize(peer_->st_), "Engine35::prefill_rows peer");
   }
   const cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) throw std::runtime_error(std::string("prefill_rows: ") + cudaGetErrorString(e));
+  check_prefill_cancel("prefill_rows");
   last_M_ = 0; pre_committed_ = false;
   return next;
 }

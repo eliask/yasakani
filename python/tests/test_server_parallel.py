@@ -1559,9 +1559,16 @@ class ParallelConstrainedServerTests(unittest.TestCase):
             def reset(self) -> None:
                 self._carrier_pos = 0
 
-            def generate(self, prompt, max_new, *, stop_ids=None, on_tokens=None, spec=None, poll_s=0.001, frontier=False):
+            def prefill_logits(self, ids, *, reset=True, cancel_requested=None):
+                return super().prefill_logits(ids, reset=reset)
+
+            def step_logits(self, token_id, *, cancel_requested=None):
+                return super().step_logits(token_id)
+
+            def generate(self, prompt, max_new, *, stop_ids=None, on_tokens=None, spec=None, poll_s=0.001, frontier=False,
+                         cancel_requested=None):
                 self.generate_calls += 1
-                self._cancelled = False
+                self._cancelled = bool(cancel_requested and cancel_requested())
                 start = self._carrier_pos if frontier else 0
                 script = self.spec_script[start:]
                 limit = min(int(max_new), len(script))

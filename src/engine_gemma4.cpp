@@ -403,24 +403,31 @@ void EngineGemma4::drop_graphs() {
   pgraph_.clear();
 }
 
+static void check_state_cuda(cudaError_t status, const char* where) {
+  if (status != cudaSuccess) throw std::runtime_error(std::string(where) + ": " + cudaGetErrorString(status));
+}
+
 void EngineGemma4::reset() {
-  cancel_.clear();
-  cudaStreamSynchronize(st_);
+  check_state_cuda(cudaStreamSynchronize(st_), "EngineGemma4::reset");
   snap_drop();
   live_drop();
   pos_ = 0; last_M_ = 0; wk_set_ = false; ++sh_epoch_;
   launch_set_int(d_pos_, 0, st_);
-  cudaMemsetAsync(part_, 0, part_i64_ * sizeof(long long), st_);
-  cudaMemsetAsync(head_part_, 0, (size_t)Mmax_ * V_ * sizeof(long long), st_);
-  cudaMemsetAsync(norm_cnt_, 0, (size_t)Pmax_ * sizeof(unsigned), st_);
-  cudaMemsetAsync(norm_ep_, 0, (size_t)Pmax_ * sizeof(unsigned), st_);
+  check_state_cuda(cudaGetLastError(), "EngineGemma4::reset");
+  auto zero = [&](void* dst, size_t bytes) {
+    check_state_cuda(cudaMemsetAsync(dst, 0, bytes, st_), "EngineGemma4::reset");
+  };
+  zero(part_, part_i64_ * sizeof(long long));
+  zero(head_part_, (size_t)Mmax_ * V_ * sizeof(long long));
+  zero(norm_cnt_, (size_t)Pmax_ * sizeof(unsigned));
+  zero(norm_ep_, (size_t)Pmax_ * sizeof(unsigned));
   if (bdr_.on) {
     for (int i = 0; i < 5; ++i) {
-      cudaMemsetAsync(bdr_.rk[i], 0, (size_t)16 * 2048 * 256 * 2, st_);
-      cudaMemsetAsync(bdr_.rv[i], 0, (size_t)16 * 2048 * 256 * 2, st_);
+      zero(bdr_.rk[i], (size_t)16 * 2048 * 256 * 2);
+      zero(bdr_.rv[i], (size_t)16 * 2048 * 256 * 2);
     }
   }
-  cudaStreamSynchronize(st_);
+  check_state_cuda(cudaStreamSynchronize(st_), "EngineGemma4::reset");
 }
 
 int EngineGemma4::xw_pick(const GemvLaunch& P, int cols_per_cta, int slots) {
@@ -706,14 +713,14 @@ int EngineGemma4::prefill(const int32_t* ids, int n) {
     done += m;
     last_m = m;
     if (!last) {
-      cudaStreamSynchronize(st_);
+      check_state_cuda(cudaStreamSynchronize(st_), "EngineGemma4::prefill");
       check_prefill_cancel("prefill");
     }
   }
   cudaMemcpyAsync(h_pin_ + G4_PIN_AM, d_next8_ + (last_m - 1), 4, cudaMemcpyDeviceToHost, st_);
   cudaMemcpyAsync(d_toks_, d_next8_ + (last_m - 1), 4, cudaMemcpyDeviceToDevice, st_);
   launch_set_int(d_pos_, pos_, st_);
-  cudaStreamSynchronize(st_);
+  check_state_cuda(cudaStreamSynchronize(st_), "EngineGemma4::prefill");
   check_prefill_cancel("prefill");
   const cudaError_t e = cudaGetLastError();
   if (e != cudaSuccess) throw std::runtime_error(std::string("EngineGemma4::prefill: ") + cudaGetErrorString(e));
@@ -739,7 +746,7 @@ int EngineGemma4::prefill_rows(const int32_t* ids, int n, int32_t* out_argmax, i
     cudaMemcpyAsync(h_pin_ + G4_PIN_AM, d_next8_, (size_t)m * 4, cudaMemcpyDeviceToHost, st_);
     if (top_ids) cudaMemcpyAsync(h_pin_ + G4_PIN_TI, top_idx_, (size_t)m * 32, cudaMemcpyDeviceToHost, st_);
     if (top_vals) cudaMemcpyAsync(h_pinf_ + G4_PINF_TV, top_val_, (size_t)m * 32, cudaMemcpyDeviceToHost, st_);
-    cudaStreamSynchronize(st_);
+    check_state_cuda(cudaStreamSynchronize(st_), "EngineGemma4::prefill_rows");
     pos_ += m;
     done += m;
     last_chunk_m = m;
@@ -758,9 +765,10 @@ int EngineGemma4::prefill_rows(const int32_t* ids, int n, int32_t* out_argmax, i
   }
   cudaMemcpyAsync(d_toks_, &first, 4, cudaMemcpyHostToDevice, st_);
   launch_set_int(d_pos_, pos_, st_);
-  cudaStreamSynchronize(st_);
+  check_state_cuda(cudaStreamSynchronize(st_), "EngineGemma4::prefill_rows");
   const cudaError_t e = cudaGetLastError();
   if (e != cudaSuccess) throw std::runtime_error(std::string("EngineGemma4::prefill_rows: ") + cudaGetErrorString(e));
+  check_prefill_cancel("prefill_rows");
   last_M_ = 0;
   return first;
 }
@@ -1315,14 +1323,9 @@ void EngineGemma4::apply_steer_site(int layer, bool is_ffn, int M) {
 }
 
 void EngineGemma4::abort_prefill_cancelled(const char* where) {
-  (void)cudaStreamSynchronize(st_);
-  live_drop();
-  last_M_ = 0;
-  wk_set_ = false;
-  ++sh_epoch_;
-  launch_set_int(d_pos_, pos_, st_);
-  (void)cudaStreamSynchronize(st_);
-  throw std::runtime_error(std::string("EngineGemma4::") + where + " cancelled");
+  check_state_cuda(cudaGetLastError(), "EngineGemma4 prefill cleanup");
+  reset();
+  throw core::PrefillInterrupted(std::string("EngineGemma4::") + where + " cancelled");
 }
 
 void EngineGemma4::set_opt(int key, int value) {

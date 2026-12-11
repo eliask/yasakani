@@ -4,8 +4,15 @@
 
 #include <atomic>
 #include <cstdint>
+#include <stdexcept>
 
 namespace yskn::core {
+
+// Thrown only after the interrupted prefill's carrier has been reset.
+class PrefillInterrupted : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
 
 /// Lock-free cancellation token for chunk-boundary mid-prefill abort across all engines.
 /// Zero GPU/CUDA involvement; safe to call `request()` from any host control thread.

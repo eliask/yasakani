@@ -94,6 +94,9 @@ public:
   void request_cancel() noexcept { cancel_.request(); }
   void clear_cancel() noexcept { cancel_.clear(); }
   bool is_cancelled() const noexcept { return cancel_.is_cancelled(); }
+  void check_prefill_cancel(const char* where) {
+    if (YSKN_UNLIKELY(cancel_.is_cancelled())) abort_prefill_cancelled(where);
+  }
   void steer_add(const std::string& raw_spec);
   void steer_clear() noexcept;
   int  steer_count() const noexcept { return steer_.count(); }
@@ -637,9 +640,6 @@ private:
                             const std::vector<unsigned long long>& hash) const;
   yskn::core::CancelToken cancel_;
   yskn::core::SteerHook steer_;
-  void check_prefill_cancel(const char* where) {
-    if (YSKN_UNLIKELY(cancel_.is_cancelled())) abort_prefill_cancelled(where);
-  }
   [[noreturn]] void abort_prefill_cancelled(const char* where);
 };
 } 

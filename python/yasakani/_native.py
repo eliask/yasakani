@@ -21,6 +21,13 @@ class YasakaniError(RuntimeError):
     """An engine or setup error with a message meant for the person running the program."""
 
 
+PREFILL_INTERRUPTED = -2  # YSKN_PREFILL_INTERRUPTED in yskn_abi.h
+
+
+class PrefillInterrupted(YasakaniError):
+    """Native prefill was interrupted and reset before publishing a prediction."""
+
+
 # name -> (argument types, result type).  Pointers are passed as plain integers (numpy ``arr.ctypes.data``).
 SIGNATURES: Dict[str, Tuple[list, object]] = {
     "yskn_open": ([C.c_char_p, I, I, I], P),
@@ -32,6 +39,7 @@ SIGNATURES: Dict[str, Tuple[list, object]] = {
     "yskn_position": ([P], I),
     "yskn_nll": ([P, P, I, P], I),
     "yskn_last_error": ([], C.c_char_p),
+    "yskn_prepare_cancel": ([P], I),
     "yskn_cancel": ([P], I),
     "yskn_set_opt": ([P, I, I], I),
     "yskn_load_bdraft": ([P, C.c_char_p], I),
