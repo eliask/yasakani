@@ -1725,6 +1725,10 @@ class EngineQwen4 {
 
   void run_linear(const Q4Weight& w, const float* x, const __half* x_h, float* y, int T, bool use_pdl,
                   bool lnord_pre_rotated = false, bool q8_prepped = false, bool verify_mode = false);
+  bool run_short_q8_shared(const Q4LayerWeights& lw, int T, float* act, cudaStream_t stream);
+  void run_overlapped_shared_q8(const Q4LayerWeights& lw, int T, bool use_pdl);
+  void run_shared_expert(const Q4LayerWeights& lw, int T, bool use_pdl, bool fused_q8,
+                         bool q8_prepped = false, bool verify_mode = false);
   void run_hc_pre(const Q4Weight& down, const Q4Weight* inj_opt, const Q4Weight& up,
                   const float* Hn, const __half* Hn_h, const int32_t* Hn_qx, const float* Hn_xsc,
                   float* x_out, __half* x_h_out, float* inj_out, int T, bool use_pdl,
