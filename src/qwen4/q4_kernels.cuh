@@ -216,11 +216,22 @@ void launch_q4_gdn_m1_fused_q8_hip(
 #endif
 
 // ---- Qwen Sparse Attention + Indexer + RotG4-256 (`q4_qsa_rotg4.cu`) ----
+struct Q4QsaRingSnapshot {
+  int32_t* tags = nullptr;
+  uint16_t* keys = nullptr;
+  uint16_t* values = nullptr;
+
+  // Rows are saved in candidate order. A later write can evict a past key
+  // that should still be exact for the current query.
+  __host__ __device__ static constexpr int row_for_key(int kp, int pos0, int query_row, int T) {
+    const int row = unsigned(kp - pos0) & Q4RotG4Layer::kRingMask;
+    return kp < pos0 && row > query_row && row < T ? row : -1;
+  }
+};
+
 struct Q4QsaVerifyMeta {
   Q4RotG4Layer rotg4;
-  int32_t* snap_rtag8 = nullptr;
-  uint16_t* snap_rk8 = nullptr;
-  uint16_t* snap_rv8 = nullptr;
+  Q4QsaRingSnapshot ring_snapshot;
   float* idx_tail_k = nullptr;
   int32_t* idx_tail_pos0 = nullptr;
   int32_t* idx_tail_len = nullptr;
@@ -270,7 +281,7 @@ void launch_q4_qsa_attn(
     float* out4096, __half* out4096_h, cudaStream_t s,
     uint16_t* k_dec_scratch = nullptr, uint16_t* v_dec_scratch = nullptr,
     int host_ctx_len = 0, uint32_t* used_mask_scratch = nullptr,
-    bool force_split = false);
+    bool force_split = false, Q4QsaRingSnapshot ring_snapshot = {});
 
 void q4_set_pdl_mask(int mask);
 int q4_get_pdl_mask();
