@@ -117,6 +117,12 @@ void launch_q4_shared_swiglu(const float* gu, float* act, __half* act_h_opt,
                              int T, int I, bool contiguous_gu, cudaStream_t s);
 void launch_q4_shared_swiglu_q8(const float* gu, int32_t* qx_out, float* xsc_out,
                                 int T, int I, bool contiguous_gu, cudaStream_t s);
+
+// CUDA Q8 shared expert for T in 1..8. act is null for fused SwiGLU quantization.
+cudaError_t launch_q4_shared_expert_q8(
+    const Q4Weight& gu_w, const Q4Weight& down_w, const float* x,
+    float* gu, float* act, int32_t* qx, float* xsc, float* out,
+    int T, bool contiguous_gu, cudaStream_t s);
 void launch_q4_shared_gate_add(const float* x, const float* sh_gate_w, const float* sh_g_pre_opt,
                                const float* sh_out, float* moe_out, int T, int H, cudaStream_t s);
 void launch_q4_argmax(const float* logits, int V, float* d_tmp_val, int32_t* d_tmp_idx,

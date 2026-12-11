@@ -2302,8 +2302,8 @@ k_dt_gemm_q8_wmma_prefill(
 #endif
 }
 
-// ---- Q8_32 M=2..8 Fallback (non-multiple-of-64 K): 8x Weight Reuse, L1-Cached X ----
-template <int T_MAX, bool UsePDL>
+// ---- Q8_32 M=2..8 with weight reuse and the M=1 lane order ----
+template <int T_MAX, bool UsePDL, bool MulK512 = false>
 __global__ void __launch_bounds__(128, 6)
 k_dt_gemv_q8_mt(
     const int8_t* __restrict__ Wq, const __half* __restrict__ Ws,
@@ -2342,7 +2342,14 @@ k_dt_gemv_q8_mt(
         const int4 x0 = dt_ldca_i4(X_i4 + static_cast<size_t>(t) * (blks * 2) + 2 * b + 0);
         const int4 x1 = dt_ldca_i4(X_i4 + static_cast<size_t>(t) * (blks * 2) + 2 * b + 1);
         const float xs = dt_ldca_f32(xsc + static_cast<size_t>(t) * blks + b);
-        acc[t] = fmaf(static_cast<float>(dt_dp4a_32(w0, w1, x0, x1)), ws * xs, acc[t]);
+        const float dot = static_cast<float>(dt_dp4a_32(w0, w1, x0, x1));
+        if constexpr (MulK512) {
+          // The M=1 K=512 GEMV multiplies in lanes 0..15 and folds in
+          // +0 from lanes 16..31. Preserve both operations, including zero signs.
+          acc[t] = dot * (ws * xs);
+        } else {
+          acc[t] = fmaf(dot, ws * xs, acc[t]);
+        }
       }
     }
     #pragma unroll
@@ -7214,6 +7221,24 @@ cudaError_t q4_dense_gemv_q8(
     return cudaGetLastError();
   }
   return cudaErrorInvalidValue;
+}
+
+cudaError_t q4_dense_gemv_q8_shared(
+    const Q4Q8WeightView& w, const int32_t* qx, const float* xsc, float* y_out,
+    int T, bool use_pdl, cudaStream_t stream) {
+  if (T == 1) return q4_dense_gemv_q8(w, qx, xsc, y_out, T, use_pdl, stream);
+
+  // Four output channels per CTA, as in the serial shared-expert GEMVs.
+  const dim3 grid(w.N / 4);
+  const dim3 block(128);
+  if (w.K == 512) {
+    return use_pdl
+        ? dt_launch(k_dt_gemv_q8_mt<8, true, true>, grid, block, 0, true, stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K, T)
+        : dt_launch(k_dt_gemv_q8_mt<8, false, true>, grid, block, 0, false, stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K, T);
+  }
+  return use_pdl
+      ? dt_launch(k_dt_gemv_q8_mt<8, true>, grid, block, 0, true, stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K, T)
+      : dt_launch(k_dt_gemv_q8_mt<8, false>, grid, block, 0, false, stream, w.wq, w.ws, qx, xsc, y_out, w.N, w.K, T);
 }
 
 #if defined(YSKN_HIP_RDNA4)
