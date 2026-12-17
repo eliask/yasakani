@@ -41,7 +41,16 @@ Different reduction orders can change a close routing decision. These experiment
 | [HC dependency ordering](https://github.com/eliask/yasakani/compare/0f75029...qwen4-hc-pdl-ordering) | Move mutable activation reads after the PDL wait. | Defensive ordering change. No production race reproduced. |
 | [Dense, HC and vocabulary head](https://github.com/eliask/yasakani/compare/bd3bec0...exact-m1-dense-hc-head) | Use decode-style arithmetic across short batches. | Diagnostic reference. An earlier [implementation](https://github.com/eliask/yasakani/commit/6940019) reduced full-vocabulary M8 verification throughput by 28–36% in a fixed-input test. |
 
-On the v0.7.5 fixture, the [oracle](https://github.com/eliask/yasakani/pull/112) found five differing comparisons on stock, three with only the router change, two with only the shared-expert change and zero with both. This held with PDL masks 0 and 24. For each changed path the test used the corresponding [router layout and shared-expert launcher](https://github.com/eliask/yasakani/commit/ba9e487). These counts measure arithmetic agreement on fixed inputs.
+On the v0.7.5 fixture, the [oracle](https://github.com/yasakani-dev/yasakani/pull/112) found five differing comparisons on stock, three with only the router change, two with only the shared-expert change and zero with both. This held with PDL masks 0 and 24. For each changed path the test used the corresponding [router layout and shared-expert launcher](https://github.com/eliask/yasakani/commit/ba9e487). These counts measure arithmetic agreement on fixed inputs.
+
+Full-model predictions still differ. On the [fixed token sequence](https://github.com/yasakani-dev/yasakani/blob/bd3bec0/bench/qwen4_qualification/tokens.json), eight-row verification matched serial decoding on the following rows. The counts held across three repetitions with PDL disabled and enabled on an RTX 5090 (Q8 head, PLE8 mmap).
+
+| Prefix length | Stock | Router only | Shared expert only | Both |
+| --- | ---: | ---: | ---: | ---: |
+| 508 | 7/8 | 8/8 | 6/8 | 8/8 |
+| 2,044 | 6/8 | 5/8 | 7/8 | 5/8 |
+
+Device argmax agreed with the separately materialized logits in every case. These two batches illustrate why component parity alone cannot justify a default change.
 
 ### Runtime and GPU scoring
 
