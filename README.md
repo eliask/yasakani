@@ -4,10 +4,7 @@ This fork collects contributions to [Yasakani](https://github.com/yasakani-dev/y
 
 ## Under review
 
-| Upstream PR | What it changes | Evidence on an RTX 5090 |
-| --- | --- | --- |
-| [#111 · Causal RotG4 ring](https://github.com/yasakani-dev/yasakani/pull/111) · [diff](https://github.com/eliask/yasakani/compare/bd3bec0...m8-causal-ring-view) | An early verification query can lose an exact BF16 key/value pair when a later row overwrites its ring slot. Read the position-tagged rollback snapshot for those rows. | All 24 [CUDA cases](https://github.com/eliask/yasakani/blob/ae8233c/src/qwen4/tests/test_q4_qsa_ring_cuda.cu) matched serial attention. Disabling snapshot reads changed every case. Zero queries primarily test value residency. |
-| [#112 · LNORD differential oracle](https://github.com/yasakani-dev/yasakani/pull/112) · [diff](https://github.com/eliask/yasakani/compare/bd3bec0...lnord-differential-oracle) | Compare eight serial calls with one eight-row call. Freeze routes to isolate expert arithmetic from expert selection. | The [opt-in diagnostic](https://github.com/eliask/yasakani/blob/46b3b43/src/qwen4/tests/test_q4_lnord_differential.cpp) exits with status 1 on stock arithmetic. Five comparisons differ in routing and shared projections. The CPU reference and frozen-route expert checks pass. |
+[#115 · Frontier logit validity](https://github.com/yasakani-dev/yasakani/pull/115) tracks whether scores belong to the current conversation position. After rollback, a conversation can still be reused even when the next-token scores are unavailable. The instance-local v3 header records that distinction across restore.
 
 ## Merged upstream
 
@@ -15,6 +12,7 @@ This fork collects contributions to [Yasakani](https://github.com/yasakani-dev/y
 | --- | --- |
 | [v0.7.4](https://github.com/yasakani-dev/yasakani/tree/v0.7.4) | [Quickstart notification tests](https://github.com/yasakani-dev/yasakani/pull/86) · [SystemOne image argument](https://github.com/yasakani-dev/yasakani/pull/87) · [PLE shared-memory barriers](https://github.com/yasakani-dev/yasakani/pull/88) · [generic FP32 argmax ordering](https://github.com/yasakani-dev/yasakani/pull/89) · [Qwen4 differential diagnostics](https://github.com/yasakani-dev/yasakani/pull/90) |
 | [v0.7.5](https://github.com/yasakani-dev/yasakani/tree/v0.7.5) | [Engine35 cleanup on failed open and normal close](https://github.com/yasakani-dev/yasakani/pull/91) |
+| [v0.7.6](https://github.com/yasakani-dev/yasakani/tree/v0.7.6) | [Causal RotG4 ring](https://github.com/yasakani-dev/yasakani/pull/111) · [LNORD differential oracle](https://github.com/yasakani-dev/yasakani/pull/112) · [Per-stream GDN scratch](https://github.com/yasakani-dev/yasakani/pull/113) · [Request-local prefill cancellation](https://github.com/yasakani-dev/yasakani/pull/114) |
 
 Upstream also addressed conversation recovery in [#84](https://github.com/yasakani-dev/yasakani/pull/84) and made committed-turn substitution opt-in in [#85](https://github.com/yasakani-dev/yasakani/pull/85). The earlier [state synchronization](https://github.com/eliask/yasakani/compare/0f75029...qwen4-python-native-state-sync) and [parent binding](https://github.com/eliask/yasakani/compare/0f75029...committed-turn-cache-parent-binding) branches document the related work on v0.7.3.
 
@@ -26,8 +24,8 @@ Each query should see the same history and attention mode it would have seen dur
 
 | Incremental diff | Problem and approach | Coverage |
 | --- | --- | --- |
-| [Per-row dense/sparse boundary](https://github.com/eliask/yasakani/compare/m8-causal-ring-view...qsa-per-row-dense-sparse-boundary) | Builds on #111. Prepare indices for the batch, then use them only from zero-based query 2051 onward. | The [boundary fixture](https://github.com/eliask/yasakani/blob/4fa4361/src/qwen4/tests/test_q4_qsa_boundary_cuda.cu) went from 48 wrong rows out of 180 on the ring-only build to zero. |
-| [Causal prefill](https://github.com/eliask/yasakani/compare/bd3bec0...prefill-qsa-causal-view) | Preserve evicted entries for queries earlier in a prefill chunk. | Frozen-input checks cover selected indices, fetched bytes and attention outputs. This standalone variant also changes short-prefill dispatch. |
+| [Per-row dense/sparse boundary](https://github.com/eliask/yasakani/compare/f599f2b...qsa-per-row-dense-sparse-boundary) | Builds on #111. Prepare indices for the batch, then use them only from zero-based query 2051 onward. | The [boundary fixture](https://github.com/eliask/yasakani/blob/cf68f44/src/qwen4/tests/test_q4_qsa_boundary_cuda.cu) went from 48 wrong rows out of 180 on stock v0.7.6 to zero. |
+| [Causal prefill](https://github.com/eliask/yasakani/compare/qsa-per-row-dense-sparse-boundary...prefill-qsa-causal-view) | Preserve evicted entries for queries earlier in a prefill chunk. | The CUDA fixture checks selected indices, fetched KV and attention outputs for matching dispatch. Short-prefill dispatch stays unchanged. Full-model predictions can still vary with chunking. |
 | [Ring geometry](https://github.com/eliask/yasakani/compare/0f75029...centralize-ring-geometry) | Share the 512-slot geometry and guard the v3 state layout. | Maintenance experiment with the existing capacity. |
 
 ### [Numerical consistency](https://github.com/yasakani-dev/yasakani/discussions/93)
@@ -56,10 +54,7 @@ Device argmax agreed with the separately materialized logits in every case. Thes
 
 | Diff | Problem and approach |
 | --- | --- |
-| [GDN scratch ownership](https://github.com/eliask/yasakani/compare/bd3bec0...q4-gdn-per-stream-scratch) | Concurrent streams can overwrite shared scratch. Bind a four-chunk workspace to each eligible portable fallback stream (10 MiB). The accelerated path already owns its workspace. Concurrent 257- and 321-token prefills matched serial output and state before and after CUDA context reset. |
-| [Request-local cancellation](https://github.com/eliask/yasakani/compare/bd3bec0...local-prefill-cancellation) | Build on [#81](https://github.com/yasakani-dev/yasakani/pull/81) to associate interruption with the active request and keep capacity refusals local. Two RTX 5090 loopback runs served overlapping requests and recovered after solo and overlapping disconnects. |
-| [Frontier logit validity](https://github.com/eliask/yasakani/compare/bd3bec0...frontier-logit-validity) | Reject stale scores after rollback and preserve availability across restore. An unavailable read leaves a valid conversation reusable. The instance-local v3 header uses a reserved word to record unavailable scores. |
-| [Raw selected logits and top-k](https://github.com/eliask/yasakani/compare/frontier-logit-validity...gpu-selected-logits-and-topk) | Return only requested scores or ranked candidates. After a 2,044-token prefill, median RTX 5090 read time was 94 µs for two scores, 138 µs for top eight and 251 µs for the full row (100 samples each). The engine still computes the full head. |
+| [Raw selected logits and top-k](https://github.com/eliask/yasakani/compare/f599f2b...gpu-selected-logits-and-topk) | Includes #115. Return raw scores in caller order or the highest scores with deterministic ties. The engine computes the full head and transfers only the requested results. |
 | [Sparse logit bias](https://github.com/eliask/yasakani/compare/0f75029...gpu-sparse-logit-bias) | Apply token policy on the GPU. Adjusted scores need a distinct contract from raw model scores. |
 
 ## Reproducing the checks
@@ -69,6 +64,8 @@ On a CUDA checkout of the corresponding topic, configure with `cmake -S . -B bui
 | Topic | Executables relative to the build directory |
 | --- | --- |
 | Ring and boundary | `test_q4_qsa_ring_snapshot`, `test_q4_qsa_ring_cuda`, plus `test_q4_qsa_boundary_cuda` on the boundary branch |
+| Causal prefill | `test_q4_qsa_causal`, `test_q4_qsa_prefill_cuda` |
+| Compact scores | `test_q4_logit_readout_args`, `test_q4_logit_readout` |
 | LNORD oracle | `test_q4_lnord_reference`, `test_q4_lnord_differential` |
 | Router and shared expert | `bin/test_q4_moe_router_parity`, `bin/test_q4_shared_expert_parity` on their respective branches |
 | GDN | `YSKN_VOLTA_PATH=1 ./test_q4_gdn_concurrent_scratch` exercises the portable implementation on the RTX 5090 |
