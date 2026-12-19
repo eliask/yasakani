@@ -7,7 +7,7 @@ import tempfile
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from yasakani.clef_pointer import ClefPointer
 from yasakani.server import ApiState, ServerConfig, bind
@@ -63,6 +63,19 @@ class PointerServerTests(unittest.TestCase):
         self.request("extract", 404, self.body)
         self.assertEqual(self.engine.calls, [])
 
+    def test_decisions_still_use_joint_head_when_pointer_loaded(self) -> None:
+        self.enable()
+        self.runner.head = Mock()
+        self.runner.head.score.return_value = ({"paid": [0.9, 0.1]}, 123)
+        body = {"state": {"invoice": 1}, "questions": {"paid": {"type": "noul", "instructions": "Paid?"}}}
+        result = self.request("systemone", 200, body)
+        self.assertEqual(result["answers"]["paid"]["noul"], 0.9)
+        self.assertEqual(result["usage"], {"input_tokens": 123, "output_tokens": 0})
+        self.request("systemone", 400, dict(body, debias="reverse"))
+        self.request("systemone", 422, dict(body, questions={}))
+        self.runner.head.score.assert_called_once()
+        self.assertEqual(self.engine.calls, [])
+
     def test_single_prefill_and_span(self):
         self.enable()
         self.assertEqual(self.request("models", 200)["data"][0]["extraction"]["head"], "pointer-v2")
@@ -82,6 +95,7 @@ class PointerServerTests(unittest.TestCase):
         self.request("chat/completions", 404, {})
         self.request("clairic", 400, dict(self.body, reference_date="2026-12-13"))
         self.request("clairic", 400, dict(self.body, fields={"age": {"type": "duration"}}))
+        self.request("clairic", 400, dict(self.body, fields={f"f{i}": {"type": "text"} for i in range(33)}))
         self.request("clairic", 404, dict(self.body, model="wrong"))
         self.request("clairic", 422, dict(self.body, fields={"f": {"type": "text", "null_threshold": 2}}))
         self.assertEqual(self.engine.calls, [])

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Standalone CUDA test of the private QSA kernels.
 #define launch_q4_qsa_prep test_launch_q4_qsa_prep
+#define launch_q4_qsa_pointer test_launch_q4_qsa_pointer
 #define launch_q4_qsa_rotg4_snap_all test_launch_q4_qsa_rotg4_snap_all
 #define launch_q4_qsa_restore_all test_launch_q4_qsa_restore_all
 #define launch_q4_qsa_index_select test_launch_q4_qsa_index_select

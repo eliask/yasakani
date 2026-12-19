@@ -25,6 +25,7 @@ from . import gpu as gpus
 from . import loop_adapter
 from . import widecheck
 from ._native import NativeLib, YasakaniError, find_library, library_loaded, pci_bus_order
+from .env_config import get_env
 from .runtime import ModelPack, RuntimeProfile, hf_inkling2_error, is_qwen4_folder, lib_has_hf_inkling2, lib_has_loop, load_qwen4_suppress_tokens, suppress_fingerprint  # noqa: F401
 from .steer import parse_steer_spec, steer_specs_from_args, validate_steer_specs  # noqa: F401
 from .selfcheck import FORMAT as SELFCHECK_FORMAT
@@ -264,7 +265,18 @@ def _add_qwen4_args(sp: argparse.ArgumentParser, *, host_experts: bool = False) 
                         "$YASAKANI_Q4_DFLASH2 or files.draft in yasakani.json)")
     g.add_argument("--vision-file", default=None, metavar="PATH",
                    help="path to a Qwen4 Vision Tower YQV4 sidecar (.yskn; default: $YASAKANI_Q4_VISION_FILE "
-                        "or files.vision in yasakani.json)")
+                        "or files.vision in yasakani.json); with --vision-backend vk-mtmd: the mmproj GGUF of Qwen4-35B-A3B")
+    g.add_argument("--vision-backend", choices=("cuda", "vk-mtmd"), default=None,
+                   help="where the Qwen4 Vision Tower runs: cuda (default; the engine's own tower on the NVIDIA GPU) or vk-mtmd "
+                        "(optional: llama.cpp mtmd + ggml-vulkan on a Vulkan device such as an integrated GPU, 0 MB of NVIDIA "
+                        "VRAM; needs --vision-file <mmproj GGUF> and --vision-vk-llama-dir).  "
+                        "Default: $YASAKANI_Q4_VISION_BACKEND or cuda")
+    g.add_argument("--vision-vk-device", default=None, metavar="DEV",
+                   help="Vulkan device of --vision-backend vk-mtmd: auto (the integrated GPU), N or VulkanN, or a part of the "
+                        "device description (for example 780M).  Default: $YASAKANI_VISION_VK_DEVICE or auto")
+    g.add_argument("--vision-vk-llama-dir", default=None, metavar="DIR",
+                   help="folder with a Vulkan build of llama.cpp (mtmd, llama, ggml, ggml-base, ggml-vulkan and ggml-cpu "
+                        "libraries; nothing is bundled) for --vision-backend vk-mtmd.  Default: $YASAKANI_VISION_VK_LLAMA_DIR")
 
 
 def _add_suppress_args(sp: argparse.ArgumentParser) -> None:
@@ -983,6 +995,27 @@ def _start_parallel(args, pack, eng, fmt, *, check: bool = True):
 def cmd_info(args) -> int:
     hooks = cli_common.hooks_from_cli_module(sys.modules[__name__])
 
+    if getattr(args, "dump_config", False):
+        d = _effective_model_dir(args)
+        family = None
+        model_id = None
+        if d:
+            try:
+                pack = ModelPack.load(d, hf_inkling2=True)
+                family = "inkling2_hf" if pack.is_hf_inkling2 else ("gemma4" if getattr(pack, "is_gemma4", False) else "qwen35")
+                model_id = pack.model_id
+            except Exception:
+                model_id = Path(d).name
+        payload = cli_common.build_dump_config(
+            args,
+            family=family,
+            model_id=model_id,
+            model_dir=d,
+            version=__version__,
+        )
+        cli_common.emit_dump_config(payload)
+        return 0
+
     def _engine_section(_found) -> bool:
         try:
             dll = find_library(args.dll)
@@ -1114,6 +1147,31 @@ def cmd_serve(args) -> int:
     conv_mib, conv_explicit = _resolve_serve_conv_cache_mib(args)  # likewise
     cfg = ServerConfig(host=args.host, port=args.port, api_key=args.api_key, default_max_tokens=args.default_max_tokens,
                        max_tokens_cap=args.max_tokens_cap, prefix_cache_mb=prefix_cache_mb, default_seed=default_seed)
+
+    if getattr(args, "dump_config", False):
+        d = _effective_model_dir(args)
+        family = None
+        model_id = None
+        if d:
+            try:
+                pack = ModelPack.load(d, hf_inkling2=True)
+                family = "inkling2_hf" if pack.is_hf_inkling2 else ("gemma4" if getattr(pack, "is_gemma4", False) else "qwen35")
+                model_id = pack.model_id
+            except Exception:
+                model_id = Path(d).name
+        if model_id:
+            cfg.model_id = model_id
+        payload = cli_common.build_dump_config(
+            args,
+            family=family,
+            model_id=model_id,
+            model_dir=d,
+            server_cfg=cfg,
+            resolved_extra={"opencc": getattr(args, "opencc", None)},
+            version=__version__,
+        )
+        cli_common.emit_dump_config(payload)
+        return 0
 
     def _setup(state, cur_cfg, base: str):
         sched = None
@@ -1650,13 +1708,18 @@ def cmd_serve_clef(args) -> int:
     path = Path(args.checkpoint)
     if not (path / "model.safetensors.index.json").is_file():
         raise YasakaniError("serve-clef requires the full Clef-2 checkpoint, including model.safetensors.index.json")
+    native = args.weights is not None or args.ple is not None
+    if native and (args.weights is None or args.ple is None):
+        raise YasakaniError("serve-clef needs both --weights and --ple for the native engine")
+    if native and not 1 <= args.max_ctx <= 16384:
+        raise YasakaniError("--max-ctx must be in [1, 16384] for Clef")
+    extra = "clef" if native else "clef-full"
     try:
         from safetensors import SafetensorError
         from .clef import ClefHead
-        from .clef_checkpoint import ClefCheckpoint
         from .qwen4_tokenizer import Qwen4Tokenizer
     except ImportError as ex:
-        raise YasakaniError(f"serve-clef requires yasakani[clef-full]: {ex}") from ex
+        raise YasakaniError(f"serve-clef requires yasakani[{extra}]: {ex}") from ex
     cfg = ServerConfig(host=args.host, port=args.port, api_key=args.api_key, model_id="Cloudflare/clef-2")
     cfg.decisions_only = True
     pointer = None
@@ -1671,11 +1734,34 @@ def cmd_serve_clef(args) -> int:
         try:
             tokenizer = Qwen4Tokenizer(path / "tiktoken.model")
             head = ClefHead(path)
-            engine = ClefCheckpoint(path, args.device)
+            if not native:
+                from .clef_checkpoint import ClefCheckpoint
+
+                engine = ClefCheckpoint(path, args.device)
+                runner = SimpleNamespace(engine=engine, tok=tokenizer, head=head, pointer=pointer, vision=engine.processor)
+                return None, runner, None, [f"ready: Clef-2 BF16 decisions at {base}/v1/systemone"]
+            from .clef_engine import ClefEngineFeatures
+            from .qwen4_native import Qwen4Engine
+        except ImportError as ex:
+            raise YasakaniError(f"serve-clef requires yasakani[{extra}]: {ex}") from ex
         except (OSError, ValueError, KeyError, RuntimeError, SafetensorError) as ex:
             raise YasakaniError(f"cannot load Clef-2 checkpoint: {ex}") from ex
-        runner = SimpleNamespace(engine=engine, tok=tokenizer, head=head, pointer=pointer, vision=engine.processor)
-        return None, runner, None, [f"ready: Clef-2 BF16 decisions at {base}/v1/systemone"]
+        # A BF16 KV cache keeps the decisions closest to the BF16 reference.
+        qwen4 = Qwen4Engine(args.weights, args.ple, max_ctx=args.max_ctx, kv_mode="bf16", ple_mode="mmap", dll=args.dll)
+        if not qwen4.supports_prefill_hidden:
+            qwen4.close()
+            raise YasakaniError("serve-clef requires a native library with yskn_q4_prefill_hidden support")
+        if pointer is not None and not qwen4.supports_clef_pointer:
+            qwen4.close()
+            raise YasakaniError("--pointer-head requires a native library with yskn_qwen4_prefill_pointer support")
+        try:
+            features = ClefEngineFeatures(qwen4, path)
+        except (OSError, ValueError, KeyError, TypeError, SafetensorError) as ex:
+            qwen4.close()
+            raise YasakaniError(f"cannot read the Clef-2 output embedding: {ex}") from ex
+        runner = SimpleNamespace(engine=features, tok=tokenizer, head=head, vision=None, pointer=pointer)
+        return features, runner, None, [f"ready: Clef-2 text decisions at {base}/v1/systemone "
+                                        f"(native engine, context {features.max_ctx} tokens)"]
 
     return cli_common.run_serve(args, cfg, setup, hooks=cli_common.hooks_from_cli_module(sys.modules[__name__]))
 
@@ -1684,11 +1770,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="yasakani", description="Run Qwen3.8-27B locally on one NVIDIA RTX GPU with the YASAKANI engine "
                                                            "(tested on the RTX 5090 under Windows).")
     ap.add_argument("--version", action="version", version="yasakani " + __version__ + (" (%s)" % BUILD_NOTE if BUILD_NOTE else ""))
-    sub = ap.add_subparsers(dest="cmd", required=True, metavar="{info,serve,chat,bench,selfcheck,verify,update,report}")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="{info,serve,serve-clef,chat,bench,selfcheck,verify,update,report}")
 
     sp = sub.add_parser("info", help="check this computer, the engine library and (with --model-dir) a model folder")
     _add_model_dir_args(sp)
     sp.add_argument("--dll")
+    sp.add_argument("--dump-config", action="store_true", default=False,
+                    help="print resolved redacted configuration as JSON and exit")
     _add_qwen4_args(sp)
     sp.set_defaults(func=cmd_info)
 
@@ -1696,10 +1784,17 @@ def build_parser() -> argparse.ArgumentParser:
     _add_model_dir_args(sp)
     sp.set_defaults(func=cmd_verify)
 
-    sp = sub.add_parser("serve-clef", help="serve text and image decisions from a full local Cloudflare/clef-2 checkpoint")
+    sp = sub.add_parser("serve-clef", help="serve Clef-2 decisions from a full local Cloudflare/clef-2 checkpoint "
+                                           "(BF16 backbone, or converted weights on the native engine)")
     sp.add_argument("--checkpoint", required=True, metavar="DIR", help="original BF16 checkpoint and joint head")
     sp.add_argument("--pointer-head", metavar="NPZ", help="optional Clef pointer-v2 weights for literal extraction")
-    sp.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="backbone device (default: cpu)")
+    sp.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="BF16 backbone device (default: cpu)")
+    sp.add_argument("--weights", metavar="FILE",
+                    help="converted Qwen4 weights (.yq4) to run the backbone on the native engine; text only")
+    sp.add_argument("--ple", metavar="FILE", help="PLE sidecar (.ple4 or .ple8) for --weights")
+    sp.add_argument("--max-ctx", type=int, default=16384, help="native engine context in tokens (default: 16384)")
+    sp.add_argument("--dll", help="path of the Qwen4 engine library (default: $YASAKANI_QWEN4_DLL, "
+                                  "or the bin folder next to the package)")
     sp.add_argument("--host", default="127.0.0.1")
     sp.add_argument("--port", type=int, default=DEFAULT_PORT)
     sp.add_argument("--api-key", default=os.environ.get("YASAKANI_API_KEY"))
@@ -1714,7 +1809,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_steer_args(sp)
     sp.add_argument("--host", default="127.0.0.1", help="address to listen on (default 127.0.0.1: this computer only)")
     sp.add_argument("--port", type=int, default=DEFAULT_PORT)
-    sp.add_argument("--api-key", default=os.environ.get("YASAKANI_API_KEY"), help="require this key (or set YASAKANI_API_KEY); needed for any non-local --host")
+    sp.add_argument("--api-key", default=get_env("YSKN_API_KEY", "YASAKANI_API_KEY"), help="require this key (or set YSKN_API_KEY / YASAKANI_API_KEY); needed for any non-local --host")
+    sp.add_argument("--dump-config", action="store_true", default=False,
+                    help="print resolved redacted configuration as JSON and exit without binding a socket or loading GPU weights")
     sp.add_argument("--default-max-tokens", type=int, default=32768, help="answer limit when a request does not give one")
     sp.add_argument("--max-tokens-cap", type=int, default=None, help="upper limit for any request")
     sp.add_argument("--seed", type=int, default=None,

@@ -34,6 +34,46 @@ inline VkBufSlice slice_sub_checked(const VkBufSlice& base, VkDeviceSize off, Vk
 
 }  // namespace
 
+// Lives for one prefill. Source positions address the KV cache, while queries
+// address the current chunk's scratch. A four-token tap can straddle chunks.
+struct EngineQwen4Vk::PointerCapture {
+  struct Push {
+    uint32_t max_ctx, rotg4_on, source_begin, source_tokens;
+    uint32_t query_begin, head_begin, tap_begin, taps_per_head;
+  };
+  const yskn_vk::rt::Pipeline& pipeline;
+  VkBufSlice scores;
+  const int32_t* spans;
+  int fields;
+  int start_pos;
+
+  void record(yskn_vk::rt::CommandBatch& cb, int pos0, int T, int max_ctx, int qsa_idx,
+              const VkBufSlice& q, const VkBufSlice& k, const Q4VkRotG4Layer& rg) const {
+    const int off = pos0 - start_pos;
+    if (off + T <= spans[2] || off >= spans[2 * fields + 1]) return;
+
+    // The unused cache mode needs valid descriptors but is never read.
+    const auto view = [&](const VkBufSlice& s) { return s.valid() ? s.view() : q.view(); };
+    const uint32_t source_tokens = static_cast<uint32_t>(spans[1] - spans[0]);
+    for (int f = 0; f < fields; ++f) {
+      const int query = spans[2 * f + 2];
+      const int begin = std::max(off, query);
+      const int end = std::min(off + T, query + 4);
+      if (begin >= end) continue;
+
+      const Push pc{static_cast<uint32_t>(max_ctx), rg.enabled ? 1u : 0u,
+                    static_cast<uint32_t>(start_pos + spans[0]), source_tokens,
+                    static_cast<uint32_t>(begin - off), static_cast<uint32_t>(qsa_idx * kQsaQHeads),
+                    static_cast<uint32_t>(4 * f + begin - query), static_cast<uint32_t>(4 * fields)};
+      cb.dispatch(pipeline,
+                  {q.view(), view(rg.kp), view(rg.vp), view(rg.ks), view(rg.vs),
+                   view(rg.ksink), view(rg.vsink), view(rg.kring), view(rg.vring), view(rg.rtag),
+                   view(k), scores.view()},
+                  &pc, sizeof(pc), (source_tokens + 7u) / 8u, kQsaQHeads, static_cast<uint32_t>(end - begin));
+    }
+  }
+};
+
 EngineQwen4Vk::EngineQwen4Vk(const std::string& yq4_path, const std::string& ple_path,
                              int max_ctx, bool use_rotg4, const std::string& dflash2_path,
                              int ple_mode_req, int device_index)
@@ -619,6 +659,12 @@ void EngineQwen4Vk::run_decoder_layer(
                    idx_k_snap8, idx_m_snap8, mrope_pos3_opt, rope_delta_);
     cb_->barrier_compute_to_compute();
 
+    // Score before scratch reuse or ring eviction. Extra loop passes have
+    // separate cache slots and do not add heads to the ten base layers.
+    if (pointer_capture_ && !extra_slot) {
+      pointer_capture_->record(*cb_, pos0, T, max_ctx_, qsa_idx, sc.qsa_q, k_bf16, rotg4);
+    }
+
     if (sparse_now) {
       q4_vk_qsa_index_select(*cb_, *ps_, sc.qsa_iq, idx_kp_fp8, idx_kp_sc,
                              pos0, T, max_groups_cap, sc.sel_idx, sc.idx_scores);
@@ -926,6 +972,14 @@ void EngineQwen4Vk::forward_tokens(
     }
   }
 
+  if (capture_hidden_) {
+    q4_vk_hc_down_inj_act(*cb_, *ps_, model_.final_hc_down, nullptr,
+                          sc.Hn, hn_qx, hn_xsc, sc.hc_lo, VkBufSlice{}, T, sc);
+    cb_->barrier_compute_to_compute();
+    q4_vk_hc_up_mix_mean(*cb_, *ps_, model_.final_hc_up, sc.Hn, sc.hc_lo, sc.hidden_out, T, sc);
+    cb_->barrier_compute_to_compute();
+  }
+
   // 6. Final HC collapse + LM Head + GPU Suppress + Argmax.
   if (need_logits) {
     if (verify_m8) {
@@ -972,7 +1026,8 @@ void EngineQwen4Vk::forward_tokens(
   }
 }
 
-int32_t EngineQwen4Vk::prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk) {
+int32_t EngineQwen4Vk::prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk,
+                               float* out_hidden) {
   const int N = static_cast<int>(ids.size());
   if (N <= 0) {
     throw std::invalid_argument("EngineQwen4Vk::prefill requires at least one token");
@@ -990,6 +1045,12 @@ int32_t EngineQwen4Vk::prefill(const std::vector<int32_t>& ids, std::vector<Laye
       throw std::runtime_error("EngineQwen4Vk::prefill cancelled");
     }
   };
+
+  capture_hidden_ = out_hidden != nullptr;
+  struct CaptureReset {
+    bool& flag;
+    ~CaptureReset() { flag = false; }
+  } capture_reset{capture_hidden_};
 
   int off = 0;
   while (off < N) {
@@ -1014,6 +1075,10 @@ int32_t EngineQwen4Vk::prefill(const std::vector<int32_t>& ids, std::vector<Laye
     }
     cb_->barrier_compute_to_host();
     cb_->submit_and_wait();
+    if (out_hidden) {
+      read_slice(model_.scratch.hidden_out, out_hidden + static_cast<size_t>(off) * static_cast<size_t>(H_),
+                 static_cast<size_t>(T) * static_cast<size_t>(H_) * sizeof(float));
+    }
 
     update_ple_ctx2_host(ids.data() + off, T);
     record_kv_prefix_tokens(pos_, ids.data() + off, T);
@@ -1033,6 +1098,60 @@ int32_t EngineQwen4Vk::prefill(const std::vector<int32_t>& ids, std::vector<Laye
   next_tok = resolve_unmasked_greedy_last_tok(next_tok);
   last_tok_out_ = next_tok;
   return next_tok;
+}
+
+void EngineQwen4Vk::prefill_pointer(const int32_t* ids, int n_tokens, const int32_t* spans,
+                                    int n_spans, float* out, int out_floats) {
+  if (pos_ + n_tokens > std::min(max_ctx_, 16384)) {
+    throw std::runtime_error("Clef pointer prefill exceeds max_ctx");
+  }
+  if (spans[0] < 0 || spans[1] <= spans[0] || spans[1] > n_tokens) {
+    throw std::invalid_argument("Invalid Clef source span");
+  }
+  const int fields = n_spans - 1;
+  const int source_tokens = spans[1] - spans[0];
+  if (source_tokens * fields > 32768) {
+    throw std::invalid_argument("Clef source tokens times fields exceeds 32768");
+  }
+  for (int i = 1; i < n_spans; ++i) {
+    const int begin = spans[2 * i], end = spans[2 * i + 1];
+    if (begin < spans[2 * i - 1] || end > n_tokens || end <= begin || end - begin != 4) {
+      throw std::invalid_argument("Clef queries must be ordered four-token spans after the source");
+    }
+  }
+  constexpr int heads = (kL / 4) * kQsaQHeads;
+  const int count = heads * fields * 4 * source_tokens;
+  if (out_floats < count) {
+    throw std::invalid_argument("Clef pointer output buffer too small");
+  }
+  for (int i = 0; i < n_tokens; ++i) {
+    if (ids[i] < 0 || ids[i] >= V_) throw std::invalid_argument("Invalid Clef token ID");
+  }
+  if (L_ != kL || n_qsa_base_ != kL / 4) {
+    throw std::invalid_argument("Clef requires ten full-attention layers in a 40-layer model");
+  }
+  for (int lid = 3; lid < L_; lid += 4) {
+    if (!model_.layers[static_cast<size_t>(lid)].is_qsa) {
+      throw std::invalid_argument("Clef requires full attention at layers 3, 7, ..., 39");
+    }
+  }
+
+  const auto& pipe = ps_->embedded("shaders/qsa/qsa_pointer", 12, sizeof(PointerCapture::Push));
+  const size_t bytes = static_cast<size_t>(count) * sizeof(float);
+  yskn_vk::rt::Buffer scores(*ctx_, bytes, yskn_vk::rt::kStorageUsage,
+                             yskn_vk::rt::MemKind::Readback, "Clef pointer scores");
+  const PointerCapture capture{pipe, scores.full_slice(), spans, fields, pos_};
+  pointer_capture_ = &capture;
+  struct CaptureReset {
+    const PointerCapture*& active;
+    ~CaptureReset() { active = nullptr; }
+  } reset_capture{pointer_capture_};
+
+  prefill(std::vector<int32_t>(ids, ids + n_tokens));
+  read_slice(capture.scores, out, bytes);
+  if (!std::all_of(out, out + count, [](float x) { return std::isfinite(x); })) {
+    throw std::runtime_error("Nonfinite Clef pointer scores");
+  }
 }
 
 int32_t EngineQwen4Vk::prefill_multimodal(

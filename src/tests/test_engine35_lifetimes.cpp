@@ -1,107 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 the YASAKANI authors
-#include <cuda_runtime.h>
+#include "mock_cuda_runtime.hpp"
+#include "core/steer_hook.cuh"
+#include "gemma4_kernels.hpp"
+#include "gpu_caps.hpp"
+#include "q35.hpp"
+#include "q35_g6.hpp"
+#include "q35_loop.hpp"
 #include <nlohmann/json.hpp>
 #include "yskn_abi.h"
 
-#include <algorithm>
 #include <array>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <map>
 #include <string>
-#include <utility>
 
 extern "C" int yskn_load_bdraft(yskn_engine*, const char*);
 extern "C" int yskn_bdraft_step(yskn_engine*, int, int, int, int);
 extern "C" int yskn_prefill_rows_k20(yskn_engine*, const int32_t*, int, int32_t*, int32_t*, int32_t*, float*);
 
 namespace {
-enum class Kind { stream, event, graph, exec, pinned, device };
-struct Resource {
-  Kind kind;
-  int device;
-  bool drained = false;
-  bool capturing = false;
-};
-enum class Fault { none, begin, end, instantiate };
-std::map<void*, Resource> live;
-int device = 0;
-int acquisition = 0;
-int fail_acquisition = 0;
-int graph_launches = 0;
-bool draining = false;
-Fault fault = Fault::none;
-cudaStream_t launch_stream = nullptr;
-
-void require(bool ok, const char* message) {
-  if (!ok) {
-    std::fprintf(stderr, "%s (CUDA device %d, acquisition %d, engine error: %s)\n",
-                 message, device, acquisition, yskn_last_error());
-    std::abort();
-  }
-}
-
-Resource& resource(void* handle, Kind kind) {
-  const auto it = live.find(handle);
-  require(it != live.end() && it->second.kind == kind, "unknown or already destroyed handle");
-  require(it->second.device == device, "CUDA call on the wrong owning device");
-  return it->second;
-}
-
-void watch_teardown() {
-  draining = true;
-  for (auto& [handle, entry] : live)
-    if (entry.kind == Kind::stream) entry.drained = false;
-}
-
-void require_drained() {
-  if (!draining) return;
-  for (const auto& [handle, entry] : live)
-    if (entry.kind == Kind::stream)
-      require(entry.drained && !entry.capturing, "resource released before all ranks drained");
-}
-
-template<class T>
-cudaError_t create(T** handle, Kind kind, size_t bytes = 1) {
-  // CUDA allocation failure leaves no handle for the caller to own.
-  if ((kind == Kind::stream || kind == Kind::event || kind == Kind::pinned) &&
-      ++acquisition == fail_acquisition) {
-    watch_teardown();
-    return cudaErrorMemoryAllocation;
-  }
-  *handle = static_cast<T*>(std::malloc(std::max<size_t>(bytes, 1)));
-  require(*handle != nullptr, "host shim allocation failed");
-  live.emplace(*handle, Resource{kind, device});
-  return cudaSuccess;
-}
-
-cudaError_t destroy(void* handle, Kind kind) {
-  if (kind == Kind::pinned || kind == Kind::device || kind == Kind::exec) require_drained();
-  auto& entry = resource(handle, kind);
-  if (kind == Kind::stream)
-    require(entry.drained && !entry.capturing, "stream destroyed before draining");
-  live.erase(handle);
-  std::free(handle);
-  return cudaSuccess;
-}
-
-int live_count(Kind kind) {
-  return std::count_if(live.begin(), live.end(), [=](const auto& item) { return item.second.kind == kind; });
-}
-
-void reset(int fail_at = 0) {
-  require(live.empty(), "CUDA handles or allocations leaked");
-  acquisition = graph_launches = 0;
-  fail_acquisition = fail_at;
-  draining = false;
-  fault = Fault::none;
-}
-
+using yskn_mock_cuda::Fault;
+using yskn_mock_cuda::Kind;
+using yskn_mock_cuda::live_count;
+using yskn_mock_cuda::require;
+using yskn_mock_cuda::reset;
+using yskn_mock_cuda::watch_teardown;
 using nlohmann::json;
+
 struct Container {
   static constexpr int payload = 16384;
   json model = {{"arch", "qwen3_5"}, {"layers", 0}, {"hidden", 5120}, {"ffn", 512},
@@ -184,16 +112,16 @@ void test_open(bool tp) {
   auto* engine = open("model.yskn", tp);
   require(engine, "valid mock model did not open");
   require(live_count(Kind::stream) == (tp ? 10 : 3), "expected Engine35 streams were not acquired");
-  const int count = acquisition;
+  const int count = yskn_mock_cuda::acquisition;
   watch_teardown();
   yskn_close(engine);
-  require(device == 0, "close left the peer device selected");
+  require(yskn_mock_cuda::device == 0, "close left the peer device selected");
 
   for (int i = 1; i <= count; ++i) {
     reset(i);
     require(open("model.yskn", tp) == nullptr, "injected acquisition failure did not fail open");
-    require(acquisition == i, "open continued acquiring after failure");
-    require(device == 0, "failed open left the peer device selected");
+    require(yskn_mock_cuda::acquisition == i, "open continued acquiring after failure");
+    require(yskn_mock_cuda::device == 0, "failed open left the peer device selected");
   }
   reset();
   std::printf("TP=%d: wrong shape, %d failed acquisitions, and normal close passed\n", tp ? 2 : 1, count);
@@ -203,15 +131,15 @@ void test_graphs() {
   auto* engine = open("model.yskn", false);
   require(engine && yskn_load_bdraft(engine, "draft.yskn") == 0, "could not load mock B-draft");
   for (auto failure : {Fault::begin, Fault::end, Fault::instantiate}) {
-    fault = failure;
+    yskn_mock_cuda::fault = failure;
     require(yskn_bdraft_step(engine, 1, 0, 0, 1) == -1, "injected graph failure did not propagate");
     require(live_count(Kind::graph) == 0 && live_count(Kind::exec) == 0, "failed graph was retained");
-    require(graph_launches == 0, "failed graph was launched");
+    require(yskn_mock_cuda::graph_launches == 0, "failed graph was launched");
   }
 
   require(yskn_bdraft_step(engine, 1, 0, 0, 1) == 0, "capture could not be retried");
   require(yskn_bdraft_step(engine, 1, 0, 0, 1) == 0, "cache could not be reused");
-  require(live_count(Kind::exec) == 1 && graph_launches == 2, "B-draft cache did not reuse executable");
+  require(live_count(Kind::exec) == 1 && yskn_mock_cuda::graph_launches == 2, "B-draft cache did not reuse executable");
   const int32_t layer = 0;
   require(yskn_set_capture(engine, &layer, 1) == 0, "could not invalidate captured passes");
   require(live_count(Kind::exec) == 0, "graph invalidation retained B-draft executable");
@@ -239,135 +167,185 @@ void test_graphs() {
 }
 }  // namespace
 
-// Supply the Runtime API to the engine objects linked without libcudart.
-// Kernels are discarded. Pinned pointers still refer to writable host memory.
-extern "C" {
-cudaError_t cudaGetDevice(int* current) { *current = device; return cudaSuccess; }
-cudaError_t cudaGetDeviceCount(int* count) { *count = 2; return cudaSuccess; }
-cudaError_t cudaSetDevice(int next) { device = next; return cudaSuccess; }
-cudaError_t cudaGetDeviceProperties(cudaDeviceProp* props, int) {
-  *props = {};
-  props->major = 12;
-  return cudaSuccess;
-}
-cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr key, int) {
-  *value = key == cudaDevAttrMultiProcessorCount || (key == cudaDevAttrCanMapHostMemory && !fail_acquisition);
-  return cudaSuccess;
-}
-cudaError_t cudaDeviceCanAccessPeer(int* access, int, int) { *access = 0; return cudaSuccess; }
-cudaError_t cudaDeviceEnablePeerAccess(int, unsigned) { return cudaSuccess; }
-cudaError_t cudaDeviceSynchronize() { return cudaSuccess; }
-cudaError_t cudaDeviceGetStreamPriorityRange(int* low, int* high) { *low = *high = 0; return cudaSuccess; }
-cudaError_t cudaFuncGetAttributes(cudaFuncAttributes* attr, const void*) {
-  *attr = {};
-  attr->binaryVersion = attr->ptxVersion = 120;
-  return cudaSuccess;
-}
-cudaError_t cudaFuncSetAttribute(const void*, cudaFuncAttribute, int) { return cudaSuccess; }
-cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int* blocks, const void*, int, size_t, unsigned) {
-  *blocks = 1;
-  return cudaSuccess;
-}
-cudaError_t cudaGetLastError() { return cudaSuccess; }
-cudaError_t cudaPeekAtLastError() { return cudaSuccess; }
-const char* cudaGetErrorName(cudaError_t) { return "injected CUDA error"; }
-const char* cudaGetErrorString(cudaError_t) { return "injected CUDA error"; }
-cudaError_t cudaMemGetInfo(size_t* free, size_t* total) { *free = *total = 0; return cudaSuccess; }
-cudaError_t cudaMalloc(void** ptr, size_t) { return create(ptr, Kind::device); }
-cudaError_t cudaMallocHost(void** ptr, size_t bytes) { return create(ptr, Kind::pinned, bytes); }
-cudaError_t cudaHostAlloc(void** ptr, size_t bytes, unsigned int) { return create(ptr, Kind::pinned, bytes); }
-cudaError_t cudaHostGetDevicePointer(void** device_ptr, void* host_ptr, unsigned int) {
-  const auto it = live.find(host_ptr);
-  require(it != live.end() && it->second.kind == Kind::pinned, "mapped pointer lost its pinned backing");
-  *device_ptr = host_ptr;
-  return cudaSuccess;
-}
-cudaError_t cudaFree(void* ptr) { return ptr ? destroy(ptr, Kind::device) : cudaSuccess; }
-cudaError_t cudaFreeHost(void* ptr) { return destroy(ptr, Kind::pinned); }
-cudaError_t cudaMemset(void*, int, size_t) { return cudaSuccess; }
-cudaError_t cudaMemsetAsync(void*, int, size_t, cudaStream_t) { return cudaSuccess; }
-cudaError_t cudaMemcpy(void*, const void*, size_t, cudaMemcpyKind) { return cudaSuccess; }
-cudaError_t cudaMemcpyAsync(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t) { return cudaSuccess; }
-cudaError_t cudaMemcpy2DAsync(void*, size_t, const void*, size_t, size_t, size_t, cudaMemcpyKind, cudaStream_t) {
-  return cudaSuccess;
-}
-cudaError_t cudaMemcpyPeerAsync(void*, int, const void*, int, size_t, cudaStream_t) { return cudaSuccess; }
-cudaError_t cudaMemcpyToSymbolAsync(const void*, const void*, size_t, size_t, cudaMemcpyKind, cudaStream_t) {
-  return cudaSuccess;
-}
-cudaError_t cudaStreamCreateWithFlags(cudaStream_t* stream, unsigned) { return create(stream, Kind::stream); }
-cudaError_t cudaStreamCreateWithPriority(cudaStream_t* stream, unsigned, int) { return create(stream, Kind::stream); }
-cudaError_t cudaStreamSynchronize(cudaStream_t stream) {
-  auto& entry = resource(stream, Kind::stream);
-  require(!entry.capturing, "attempted synchronization during capture");
-  entry.drained = true;
-  return cudaSuccess;
-}
-cudaError_t cudaStreamDestroy(cudaStream_t stream) { return destroy(stream, Kind::stream); }
-cudaError_t cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t, unsigned) {
-  resource(stream, Kind::stream);
-  return cudaSuccess;
-}
-cudaError_t cudaEventCreate(cudaEvent_t* event) { return create(event, Kind::event); }
-cudaError_t cudaEventCreateWithFlags(cudaEvent_t* event, unsigned) { return create(event, Kind::event); }
-cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t, cudaEvent_t) { *ms = 0; return cudaSuccess; }
-cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t) { resource(event, Kind::event); return cudaSuccess; }
-cudaError_t cudaEventSynchronize(cudaEvent_t event) { resource(event, Kind::event); return cudaSuccess; }
-cudaError_t cudaEventDestroy(cudaEvent_t event) { return destroy(event, Kind::event); }
-cudaError_t cudaStreamBeginCapture(cudaStream_t stream, cudaStreamCaptureMode) {
-  auto& entry = resource(stream, Kind::stream);
-  require(!entry.capturing, "previous capture was left active");
-  if (fault == Fault::begin) { fault = Fault::none; return cudaErrorUnknown; }
-  entry.capturing = true;
-  return cudaSuccess;
-}
-cudaError_t cudaStreamEndCapture(cudaStream_t stream, cudaGraph_t* graph) {
-  require(std::exchange(resource(stream, Kind::stream).capturing, false), "ended an inactive capture");
-  if (fault == Fault::end) { fault = Fault::none; return cudaErrorStreamCaptureInvalidated; }
-  return create(graph, Kind::graph);
-}
-cudaError_t cudaStreamIsCapturing(cudaStream_t stream, cudaStreamCaptureStatus* status) {
-  *status = resource(stream, Kind::stream).capturing ? cudaStreamCaptureStatusActive : cudaStreamCaptureStatusNone;
-  return cudaSuccess;
-}
-cudaError_t cudaGraphInstantiate(cudaGraphExec_t* exec, cudaGraph_t graph, unsigned long long) {
-  resource(graph, Kind::graph);
-  if (fault == Fault::instantiate) { fault = Fault::none; return cudaErrorMemoryAllocation; }
-  return create(exec, Kind::exec);
-}
-cudaError_t cudaGraphDestroy(cudaGraph_t graph) { return destroy(graph, Kind::graph); }
-cudaError_t cudaGraphExecDestroy(cudaGraphExec_t exec) { return destroy(exec, Kind::exec); }
-cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t stream) {
-  resource(exec, Kind::exec);
-  resource(stream, Kind::stream).drained = false;
-  ++graph_launches;
-  return cudaSuccess;
-}
-cudaError_t cudaLaunchKernel(const void*, dim3, dim3, void**, size_t, cudaStream_t) { return cudaSuccess; }
-cudaError_t cudaLaunchKernelExC(const cudaLaunchConfig_t*, const void*, void**) { return cudaSuccess; }
-unsigned __cudaPushCallConfiguration(dim3, dim3, size_t, cudaStream_t stream) {
-  launch_stream = stream;
-  return 0;
-}
-cudaError_t __cudaPopCallConfiguration(dim3*, dim3*, size_t* shared, void* stream) {
-  *shared = 0;
-  *static_cast<cudaStream_t*>(stream) = launch_stream;
-  return cudaSuccess;
-}
-cudaError_t __cudaGetKernel(cudaKernel_t*, const void*) { return cudaSuccess; }
-cudaError_t __cudaLaunchKernel(cudaKernel_t, dim3, dim3, void**, size_t, cudaStream_t) { return cudaSuccess; }
-void** __cudaRegisterFatBinary(void*) { return nullptr; }
-void __cudaRegisterFatBinaryEnd(void**) {}
-void __cudaUnregisterFatBinary(void**) {}
-void __cudaRegisterFunction(void**, const char*, char*, const char*, int, uint3*, uint3*, dim3*, dim3*, int*) {}
-void __cudaRegisterVar(void**, char*, char*, const char*, int, size_t, int, int) {}
-}  // extern "C"
+// No-op stubs for Engine35 / Gemma4 CUDA kernel & helper TUs (ZERO .cu files / ZERO libcudart).
+extern "C" int yskn_repack_warp_to_frag(const uint32_t*, uint32_t*, int, int, int, void*) { return 0; }
+
+namespace yskn {
+size_t bdr_attn_part_bytes() { return 256; }
+int bdr_shead_grid() { return 1; }
+size_t bdr_topk_cand() { return 256; }
+size_t g4_bdr_attn_part_bytes() { return 256; }
+int g4_bdr_shead_grid() { return 1; }
+void g4_embed_ln1_a8_11_kernel(uint32_t const*, int, uint16_t const*, uint16_t const*, int8_t const*, int const*, float*, uint16_t const*, float, int8_t const*, int8_t*, float*, float*, uint32_t*, uint32_t*, int) {}
+void g4_post_attn_pre_mlp_a8_11_kernel(long long*, float const*, float const*, int8_t const*, float*, uint16_t const*, uint16_t const*, float, int8_t const*, int8_t*, float*, float*, uint32_t*, uint32_t*, int, int) {}
+void g4_post_mlp_next_ln_a8_11_kernel(long long*, float const*, float const*, int8_t const*, float*, uint16_t const*, uint16_t const*, uint16_t const*, float, int8_t const*, int8_t*, float*, float*, float*, uint32_t*, uint32_t*, int, int) {}
+void gpu_code_arch(int* ptx, int* sass) { if (ptx) *ptx = 120; if (sass) *sass = 120; }
+bool gpu_sm90_features() { return false; }
+bool gpu_volta_path() { return false; }
+void init_q35_atx_kvx_attrs() {}
+void launch_argmax(yskn::ArgmaxArgs const&, cudaStream_t) {}
+void launch_bdr_a8(float const*, int, int, float const*, uint16_t const*, int8_t const*, float*, int8_t*, float*, int, cudaStream_t) {}
+void launch_bdr_a8_cap(float const*, int, int, int8_t const*, int8_t*, float*, int, cudaStream_t) {}
+void launch_bdr_a8_cap_rows(float const*, int, int const*, int8_t const*, int8_t*, float*, int, cudaStream_t) {}
+void launch_bdr_a8n(float const*, int, int, float, uint16_t const*, int8_t const*, float*, int8_t*, float*, int, cudaStream_t) {}
+void launch_bdr_a8n_rows(float const*, int, int, float, uint16_t const*, int8_t const*, float*, int8_t*, float*, int, int const*, cudaStream_t) {}
+void launch_bdr_attn_comb_a8(float const*, int8_t const*, int8_t*, float*, int, cudaStream_t) {}
+void launch_bdr_attn_part(float const*, float const*, float const*, uint16_t const*, uint16_t const*, int const*, int, float*, cudaStream_t) {}
+void launch_bdr_attn_part_ms(float const*, float const*, float const*, float*, yskn::BdrMs const&, cudaStream_t) {}
+void launch_bdr_block_ids(int const*, int, int*, int, cudaStream_t) {}
+void launch_bdr_block_ids_ms(int const*, int, int*, int, yskn::BdrMs const&, cudaStream_t) {}
+void launch_bdr_dynconv_a8(long long*, float const*, float const*, float*, float const*, uint16_t const*, int8_t const*, int8_t*, float*, int, cudaStream_t) {}
+void launch_bdr_dynconv_a8_ms(long long*, float const*, float const*, float*, float const*, uint16_t const*, int8_t const*, int8_t*, float*, int, int const*, cudaStream_t) {}
+void launch_bdr_embed(uint16_t const*, int const*, float*, int, cudaStream_t) {}
+void launch_bdr_glu_a8(long long*, long long*, float const*, float const*, float const*, int, int8_t const*, int8_t*, float*, int, cudaStream_t) {}
+void launch_bdr_hcap(float const*, float const*, int const*, uint16_t const*, uint16_t const*, int*, int const*, int const*, float const*, float const*, uint8_t*, int*, int const*, int const*, int, cudaStream_t) {}
+void launch_bdr_hproj(float const*, uint16_t const*, float*, int, cudaStream_t) {}
+void launch_bdr_kv_ring(long long*, long long*, float const*, float const*, float const*, uint16_t const*, int const*, float, uint16_t*, uint16_t*, int, cudaStream_t) {}
+void launch_bdr_kv_ring_ms(long long*, long long*, float const*, float const*, float const*, uint16_t const*, float, int, yskn::BdrMsCtx const&, cudaStream_t) {}
+void launch_bdr_map_ids(int*, int const*, int, cudaStream_t) {}
+void launch_bdr_post(long long*, float const*, float const*, int, float*, int, int, cudaStream_t) {}
+void launch_bdr_post_conv_res(long long*, float const*, float const*, float const*, uint16_t const*, int, float*, cudaStream_t) {}
+void launch_bdr_post_conv_res_ms(long long*, float const*, float const*, float const*, uint16_t const*, int, float*, int const*, cudaStream_t) {}
+void launch_bdr_qkv_post(long long*, long long*, long long*, float const*, float const*, float const*, float const*, uint16_t const*, uint16_t const*, int const*, float, float*, float*, float*, int, cudaStream_t) {}
+void launch_bdr_qkv_post_ms(long long*, long long*, long long*, float const*, float const*, float const*, float const*, uint16_t const*, uint16_t const*, int const*, float, float*, float*, float*, int, cudaStream_t) {}
+void launch_bdr_select(float const*, float const*, int const*, uint16_t const*, uint16_t const*, int*, int*, yskn::Q35SmpParams const*, int const*, int const*, int, cudaStream_t, int*, float*, int*) {}
+void launch_bdr_select_ms(float const*, float const*, int const*, uint16_t const*, uint16_t const*, int*, yskn::Q35SmpParams const*, int const*, yskn::BdrMs const&, cudaStream_t) {}
+void launch_bdr_shead(float const*, float const*, int8_t const*, float const*, int8_t const*, float const*, int, int, int, float*, float*, uint32_t*, int*, int*, float*, float*, int*, int, cudaStream_t) {}
+void launch_bdr_topk16(float*, int, float*, int*, int, float*, int*, cudaStream_t) {}
+void launch_g4_argmax_softcap(long long*, float const*, float const*, int, float, uint8_t const*, int, int, float*, int*, float*, int*, uint32_t*, int*, int*, int, cudaStream_t) {}
+void launch_g4_attn_gl(uint16_t const*, uint8_t const*, uint16_t const*, uint8_t const*, uint16_t const*, uint16_t const*, uint16_t const*, uint16_t const*, uint16_t const*, int const*, uint8_t const*, int, int, float*, float*, float*, int8_t const*, int8_t*, float*, int, cudaStream_t) {}
+void launch_g4_attn_sl(uint16_t const*, uint16_t const*, uint16_t const*, int const*, uint8_t const*, int, float*, float*, float*, int8_t const*, int8_t*, float*, int, cudaStream_t) {}
+void launch_g4_bdr_a8_cap(float const*, int, int, int8_t const*, int8_t*, float*, int, int, cudaStream_t) {}
+void launch_g4_bdr_a8n(float const*, int, float, uint16_t const*, int8_t const*, float*, int8_t*, float*, int, int, cudaStream_t) {}
+void launch_g4_bdr_attn_comb_a8(float const*, int8_t const*, int8_t*, float*, int, int, cudaStream_t) {}
+void launch_g4_bdr_attn_part(float const*, float const*, float const*, uint16_t const*, uint16_t const*, int const*, int, float*, cudaStream_t) {}
+void launch_g4_bdr_dynconv_a8(long long*, float const*, float const*, float*, float const*, uint16_t const*, int8_t const*, int8_t*, float*, int, int, cudaStream_t) {}
+void launch_g4_bdr_embed(uint32_t const*, int, uint16_t const*, uint16_t const*, int8_t const*, int const*, float*, int, cudaStream_t) {}
+void launch_g4_bdr_glu_a8(long long*, long long*, float const*, float const*, float const*, int, int8_t const*, int8_t*, float*, int, int, cudaStream_t) {}
+void launch_g4_bdr_hcap(float const*, float const*, int const*, uint16_t const*, uint16_t const*, int*, int const*, int const*, float const*, float const*, uint8_t*, int*, int const*, int const*, int, cudaStream_t) {}
+void launch_g4_bdr_hproj(float const*, uint16_t const*, float*, int, cudaStream_t) {}
+void launch_g4_bdr_kv_ring(long long*, long long*, float const*, float const*, float const*, uint16_t const*, int const*, float, uint16_t*, uint16_t*, int, cudaStream_t) {}
+void launch_g4_bdr_post(long long*, float const*, float const*, int, float*, int, int, cudaStream_t) {}
+void launch_g4_bdr_post_conv_res(long long*, float const*, float const*, float const*, uint16_t const*, int, float*, cudaStream_t) {}
+void launch_g4_bdr_qkv_post(long long*, long long*, long long*, float const*, float const*, float const*, float const*, uint16_t const*, uint16_t const*, int const*, float, float*, float*, float*, int, cudaStream_t) {}
+void launch_g4_bdr_shead(float const*, float const*, int8_t const*, float const*, int8_t const*, float const*, int, int, int, float*, float*, uint32_t*, int*, int*, float*, float*, int*, int, cudaStream_t) {}
+void launch_g4_embed_ln1_a8(uint32_t const*, int, uint16_t const*, uint16_t const*, int8_t const*, int const*, int, float*, uint16_t const*, float, int8_t const*, int8_t*, float*, float*, uint32_t*, uint32_t*, int, int, cudaStream_t) {}
+void launch_g4_gelu_mul_a8(long long*, long long*, float const*, float const*, float const*, int8_t const*, int8_t const*, int8_t const*, int8_t*, float*, int, int, cudaStream_t) {}
+void launch_g4_init_rope(float*, float, float*, float, cudaStream_t) {}
+void launch_g4_kv_promote(yskn::G4KvPromoteEntry const*, int, float*, int, int, int*, int*, int, int, int, cudaStream_t) {}
+void launch_g4_post_attn_pre_mlp_a8(long long*, float const*, float const*, int8_t const*, float*, uint16_t const*, uint16_t const*, float, int8_t const*, int8_t*, float*, float*, uint32_t*, uint32_t*, int, int, int, cudaStream_t) {}
+void launch_g4_post_mlp_next_ln_a8(long long*, float const*, float const*, int8_t const*, float*, uint16_t const*, uint16_t const*, uint16_t const*, float, int8_t const*, int8_t*, float*, float*, float*, uint32_t*, uint32_t*, int, int, int, cudaStream_t) {}
+void launch_g4_qkv_gl_post(long long*, long long*, float const*, float const*, float const*, int8_t const*, int8_t const*, uint16_t const*, uint16_t const*, float, float const*, int const*, uint8_t const*, int, int, uint16_t*, uint8_t*, uint16_t*, uint8_t*, uint16_t*, uint16_t*, uint16_t*, uint16_t*, uint16_t*, cudaStream_t) {}
+void launch_g4_qkv_sl_post(long long*, long long*, long long*, float const*, float const*, float const*, float const*, int8_t const*, int8_t const*, int8_t const*, uint16_t const*, uint16_t const*, float, float const*, int const*, uint8_t const*, int, uint16_t*, uint16_t*, uint16_t*, cudaStream_t) {}
+void launch_l2pf(yskn::Q35Pf const&, cudaStream_t) {}
+void launch_lnord(yskn::GemvLaunch const&, cudaStream_t) {}
+void launch_lnord_xw(yskn::GemvLaunch const&, cudaStream_t) {}
+void launch_loop_cd_hidden(float*, float const*, float, int, int const*, int, cudaStream_t) {}
+void launch_loop_cross_mixer(float*, float const*, yskn::LoopCrossMixer const&, int, float*, float*, int, cudaStream_t) {}
+void launch_loop_lora_add_bf16(uint16_t const*, float const*, float, yskn::LoopLoraPair const&, float const*, float*, uint16_t*, int, int, int, cudaStream_t) {}
+void launch_loop_lora_add_f32(uint16_t const*, float const*, float, yskn::LoopLoraPair const&, float const*, float*, float*, int, int, int, cudaStream_t) {}
+void launch_loop_lora_write_f32(uint16_t const*, float const*, float, yskn::LoopLoraPair const&, float const*, float*, float*, int, cudaStream_t) {}
+void launch_loop_think_commit(int const*, int, int*, cudaStream_t) {}
+void launch_loop_think_mask(int const*, uint8_t const*, int, int, int, int, int*, int*, cudaStream_t) {}
+void launch_loop_workspace_entry(float const*, float const*, yskn::LoopWorkspaceEntry const&, int, float*, float*, float*, float*, int, cudaStream_t) {}
+void launch_nll(yskn::NllArgs const&, cudaStream_t) {}
+void launch_pfa(yskn::GemvLaunch const&, int, int, cudaStream_t) {}
+void launch_pfa_xw(yskn::GemvLaunch const&, int, cudaStream_t) {}
+void launch_prompt_head_rows(yskn::PromptHeadRows const&, cudaStream_t) {}
+void launch_prompt_logits(yskn::ArgmaxArgs const&, cudaStream_t) {}
+void launch_q35_ab(yskn::Q35AbArgs const&, cudaStream_t) {}
+void launch_q35_attn_post(yskn::Q35AttnPostArgs const&, cudaStream_t) {}
+void launch_q35_attn_post_ms(yskn::Q35AttnPostArgs const&, yskn::Q35AttnPostMs const&, cudaStream_t) {}
+void launch_q35_atx_rotg4_ms(yskn::Q35AtxKvxArgs const&, yskn::Q35RotG4Ms const&, cudaStream_t) {}
+void launch_q35_capture_a8(float const*, int, int, int, int8_t const*, int8_t*, float*, int, cudaStream_t) {}
+void launch_q35_combine(yskn::Q35CombineArgs const&, cudaStream_t) {}
+void launch_q35_combine_ms(yskn::Q35CombineArgs const&, int const*, cudaStream_t) {}
+void launch_q35_conv(yskn::Q35ConvArgs const&, cudaStream_t) {}
+void launch_q35_conv_ms(yskn::Q35ConvArgs const&, yskn::Q35ConvMs const&, cudaStream_t) {}
+void launch_q35_embed(yskn::Q35EmbArgs const&, int, cudaStream_t) {}
+bool launch_q35_g6(yskn::GemvLaunch const&, yskn::Q35G6Workspace&, int, cudaStream_t, bool) { return false; }
+void launch_q35_gdn_out(yskn::Q35GdnOutArgs const&, cudaStream_t) {}
+void launch_q35_head_first_combine(yskn::Q35CombineArgs const&, cudaStream_t) {}
+void launch_q35_iota(int*, int, cudaStream_t) {}
+void launch_q35_mix(yskn::Q35MixArgs const&, cudaStream_t) {}
+void launch_q35_mlp(yskn::Q35MlpArgs const&, cudaStream_t) {}
+void launch_q35_ms_hist(yskn::Q35MsHistArgs const&, cudaStream_t) {}
+void launch_q35_mtp_log(int const*, float const*, int const*, int*, float*, int*, cudaStream_t) {}
+bool launch_q35_pf_fa2_rotg4(yskn::Q35PfFa2Args const&, cudaStream_t) { return false; }
+void launch_q35_pick(int const*, int const*, int*, int*, cudaStream_t) {}
+void launch_q35_pos_slices(int const*, int*, int, int, cudaStream_t) {}
+bool launch_q35_prefill_atx_kvx(yskn::Q35AtxKvxArgs const&, cudaStream_t) { return false; }
+void launch_q35_res_norm(yskn::Q35ResNormArgs const&, cudaStream_t) {}
+void launch_q35_res_norm_row(yskn::Q35ResNormArgs const&, cudaStream_t) {}
+void launch_q35_res_norm_xsm(yskn::Q35XsmResArgs const&, cudaStream_t) {}
+void launch_q35_residual(yskn::Q35ResNormArgs const&, cudaStream_t) {}
+void launch_q35_rope_table(float2*, int, cudaStream_t, int, bool) {}
+void launch_q35_smp(yskn::Q35SmpArgs const&, cudaStream_t) {}
+void launch_q35_smp_ms(yskn::Q35SmpArgs const&, int const*, yskn::Q35SmpParams const*, cudaStream_t) {}
+void launch_q35_state(yskn::Q35StateArgs const&, cudaStream_t) {}
+void launch_q35_state_ms(yskn::Q35StateArgs const&, yskn::Q35StateMs const&, cudaStream_t) {}
+void launch_q35_state_nb(yskn::Q35StateArgs const&, cudaStream_t) {}
+void launch_q35_visual_embed(uint16_t*, uint16_t const*, int const*, uint16_t const*, int const*, int const*, int, int, cudaStream_t) {}
+void launch_q35_visual_rope(float2*, int, int const*, int, int, cudaStream_t, int, bool) {}
+void launch_q35_xsm_xn(float const*, float const*, uint16_t const*, float, int, uint16_t*, cudaStream_t) {}
+void launch_rotg4_ring_commit(uint16_t const*, uint16_t const*, uint16_t*, uint16_t*, int const*, int, int, int, int, cudaStream_t, int, int) {}
+void launch_set_int(int*, int, cudaStream_t) {}
+void launch_set_ints(yskn::SetInts const&, cudaStream_t) {}
+void launch_topk8(yskn::TopkArgs const&, cudaStream_t) {}
+void launch_topk8_stripe_merge(yskn::TopkStripeArgs const&, cudaStream_t) {}
+void launch_tp2_add_bf16_to_f32(float const*, uint16_t const*, float*, int, cudaStream_t) {}
+void launch_tp2_add_inplace_f32(float const*, float*, int, cudaStream_t) {}
+void launch_tp2_add_inplace_i64(long long const*, long long*, int, cudaStream_t) {}
+void launch_tp2_allreduce_p2p_pull(float const*, float const*, float*, int, cudaStream_t) {}
+void launch_tp2_allreduce_p2p_pull_i64(long long const*, long long const*, long long*, int, cudaStream_t) {}
+void launch_tp2_allreduce_same_gpu(float const*, float const*, float const*, float const*, float const*, float const*, float*, float*, int, int, cudaStream_t) {}
+void launch_tp2_allreduce_same_gpu_i64_exact(float const*, float const*, float*, float*, int, int, cudaStream_t) {}
+void launch_tp2_amax_local(float const*, float*, int, int, cudaStream_t) {}
+void launch_tp2_amax_local_dual(float const*, float*, float*, int, int, cudaStream_t) {}
+void launch_tp2_amax_merge(float const*, float const*, float*, int, cudaStream_t) {}
+void launch_tp2_amax_same_gpu(float const*, float const*, float*, float*, int, int, cudaStream_t) {}
+void launch_tp2_copy_zero_i64(float const*, long long*, int, int, cudaStream_t) {}
+void launch_tp2_copy_zero_i64_dual(float const*, long long*, long long*, int, int, cudaStream_t) {}
+void launch_tp2_f32_to_bf16(float const*, uint16_t*, int, cudaStream_t) {}
+void launch_tp2_local_nll_stats(float const*, int const*, int, int, int, float*, float*, float*, cudaStream_t) {}
+void launch_tp2_local_topk20(float const*, int, int, int, int, float*, int*, float*, int*, cudaStream_t) {}
+void launch_tp2_merge_argmax(float const*, int const*, float const*, int const*, int*, int, int*, int*, int, cudaStream_t) {}
+void launch_tp2_merge_nll(float const*, float const*, float const*, float const*, float const*, float const*, float*, int, cudaStream_t) {}
+void launch_tp2_merge_sample(float const*, int const*, float const*, int const*, yskn::Q35SmpParams const*, int const*, uint8_t const*, int, int, int*, int*, int*, cudaStream_t, float*, int*) {}
+void launch_tp2_merge_topk8(float const*, int const*, float const*, int const*, float*, int*, int*, int, int, cudaStream_t) {}
+void launch_tp2_reduce_local_argmax(float const*, int const*, float*, int*, int, int, cudaStream_t) {}
+void launch_wk_attn_post(yskn::Q35AttnPostArgs const&, uint8_t const*, cudaStream_t) {}
+void launch_wk_conv(yskn::Q35ConvArgs const&, uint8_t const*, cudaStream_t) {}
+void launch_wk_fill(int*, uint8_t const*, int const*, int, int, cudaStream_t) {}
+void launch_wk_promote(yskn::WkCopy const*, int, int, int, int, int, cudaStream_t, int) {}
+void launch_wk_state(yskn::Q35StateArgs const&, uint8_t const*, cudaStream_t) {}
+void lnord_build(uint4 const*, int, int, int, uint4*, cudaStream_t) {}
+size_t lnord_bytes(int N, int Kc, int K) { return std::max<size_t>(256, static_cast<size_t>(N) * Kc * K / 8); }
+bool lnord_eligible(yskn::GemvLaunch const&) { return true; }
+bool lnord_xw_eligible(yskn::GemvLaunch const&) { return false; }
+bool pfa_eligible(yskn::GemvLaunch const&) { return false; }
+void q35_g6_decode(yskn::TensorDev const&, uint4*, cudaStream_t) {}
+void q35_g6_prepare(yskn::Q35G6Workspace&, int) {}
+void q35_loop_load(yskn::Q35LoopState&, std::string const&, std::vector<bool> const&, int, int, int, size_t*) {}
+void q35_set_pm(int, cudaStream_t) {}
+bool q35_smp2_on() { return true; }
+void select_gpu(int) {}
+
+namespace core {
+template <typename ActT>
+void launch_steer_subblock(ActT*, int, int, const SteerLayerOp*, int, float*, size_t, cudaStream_t) {}
+template void launch_steer_subblock<float>(float*, int, int, const SteerLayerOp*, int, float*, size_t, cudaStream_t);
+void SteerHook::clear() noexcept { entries_.clear(); any_active_ = false; total_vram_bytes_ = 0; }
+void SteerHook::add_spec(const std::string&, int, int, cudaStream_t, int) {}
+uint64_t SteerHook::state_hash() const noexcept { return 0; }
+}  // namespace core
+}  // namespace yskn
 
 int main() {
-  setenv("YSKN_Q35_XSUM", "1", 1);
+  yskn_mock_cuda::error_cb = yskn_last_error;
+  yskn_mock_cuda::set_env("YSKN_Q35_XSUM", "1");
   const auto build_dir = std::filesystem::current_path();
-  char fixture_dir[] = "engine35-fixtures-XXXXXX";
-  require(mkdtemp(fixture_dir), "could not create fixture directory");
+  const auto fixture_dir = yskn_mock_cuda::make_temp_dir("engine35-fixtures");
   std::filesystem::current_path(fixture_dir);
   write_containers();
   test_open(false);

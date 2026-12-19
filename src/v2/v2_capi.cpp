@@ -7,12 +7,16 @@
 
 #include "yskn_v2_abi.h"
 #include "core/iengine.hpp"
-#include "engine35.hpp"
-#include "engine_gemma4.hpp"
-#include "gpu_caps.hpp"
+#if !defined(YSKN_V2_EXTERNAL_ONLY)
+#  include "engine35.hpp"
+#  include "engine_gemma4.hpp"
+#  include "gpu_caps.hpp"
+#endif
 
-#include <cuda_runtime.h>
-#include <cuda_runtime_api.h>
+#if !defined(YSKN_V2_NO_CUDA)
+#  include <cuda_runtime.h>
+#  include <cuda_runtime_api.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -103,6 +107,11 @@ int32_t map_v2_exception(const std::exception& ex) {
 // Ensures the calling host thread targets the engine's GPU before any CUDA/HIP call.
 // Intentionally does NOT restore device 0 on scope exit so worker threads bound to
 // GPU >= 1 never create an unwanted context on GPU 0.
+#if defined(YSKN_V2_NO_CUDA)
+struct DevGuard {
+  explicit DevGuard(int) noexcept {}
+};
+#else
 struct DevGuard {
   explicit DevGuard(int dev) {
     if (dev < 0) return;
@@ -115,6 +124,7 @@ struct DevGuard {
     }
   }
 };
+#endif
 
 inline void require_engine(const yskn_v2_engine* e, const char* fn_name) {
   if (!e || !e->eng) {
@@ -140,6 +150,7 @@ std::vector<FactoryEntry>& factory_registry() {
   return reg;
 }
 
+#if !defined(YSKN_V2_EXTERNAL_ONLY)
 // ---------------------------------------------------------------------------
 // Engine35Adapter (Qwen3.5)
 // ---------------------------------------------------------------------------
@@ -1050,6 +1061,7 @@ class EngineGemma4Adapter final : public yskn::IEngine,
   std::vector<int32_t> pending_verify_;
   std::vector<int32_t> pending_argmax_;
 };
+#endif  // !defined(YSKN_V2_EXTERNAL_ONLY)
 
 void copy_cstr_bounded(char* dst, size_t cap, const char* src) noexcept {
   if (!dst || cap == 0) return;
@@ -1135,7 +1147,10 @@ YSKN_V2_API int32_t yskn_v2_abi_version(void) {
 }
 
 YSKN_V2_API const char* yskn_v2_build_info(void) {
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(YSKN_V2_NO_CUDA)
+  return "abi=" YSKN_V2_STR(YSKN_V2_ABI_VERSION)
+         ";backend=host;no_cuda=1";
+#elif defined(__HIP_PLATFORM_AMD__)
   return "abi=" YSKN_V2_STR(YSKN_V2_ABI_VERSION)
          ";hip=" YSKN_V2_STR(HIP_VERSION_MAJOR) "." YSKN_V2_STR(HIP_VERSION_MINOR) "." YSKN_V2_STR(HIP_VERSION_PATCH)
          ";amd=1;wide=1;loop=1;rotg4=1";
@@ -1194,6 +1209,11 @@ YSKN_V2_API yskn_v2_engine* yskn_v2_open(const char* model_path, const yskn_v2_o
     }
 
     // 2. Built-in .yskn v1 container dispatch (Engine35 / EngineGemma4).
+#if defined(YSKN_V2_EXTERNAL_ONLY)
+    throw V2StatusError(
+        YSKN_V2_ERR_UNSUPPORTED_CAP,
+        std::string("yskn_v2_open: no registered engine factory accepted: ") + model_path);
+#else
     if (req.backend && req.backend[0]) {
       const std::string be = to_lower_ascii(req.backend);
 #if defined(__HIP_PLATFORM_AMD__) || defined(YSKN_HIP)
@@ -1273,6 +1293,7 @@ YSKN_V2_API yskn_v2_engine* yskn_v2_open(const char* model_path, const yskn_v2_o
     handle->eng = std::move(eng);
     handle->dev = primary_dev;
     return handle.release();
+#endif  // defined(YSKN_V2_EXTERNAL_ONLY)
   } catch (const std::exception& ex) {
     (void)map_v2_exception(ex);
     return nullptr;
@@ -1285,9 +1306,11 @@ YSKN_V2_API yskn_v2_engine* yskn_v2_open(const char* model_path, const yskn_v2_o
 YSKN_V2_API void yskn_v2_close(yskn_v2_engine* e) {
   if (!e) return;
   try {
+#if !defined(YSKN_V2_NO_CUDA)
     if (e->dev >= 0) {
       (void)cudaSetDevice(e->dev);
     }
+#endif
     delete e;
   } catch (...) {
   }

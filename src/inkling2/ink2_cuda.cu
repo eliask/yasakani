@@ -13,7 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 #include "ink2_kargs.h"
 #include "ink2_fast.h"  // fast kernels
@@ -95,6 +97,9 @@ struct CudaBackend : Backend {
   bool use_volta = false;
   int max_block_cache[KID_COUNT] = {};
   size_t used = 0;
+  std::mutex alloc_mu;
+  std::unordered_map<void*, size_t> alloc_sizes;
+  bool capturing = false;
   bool failed = false;
   int multiprocessors = 0;
   size_t draft_l2_bytes = 0;
@@ -103,6 +108,12 @@ struct CudaBackend : Backend {
 
   ~CudaBackend() override {
     bind_dev();
+    if (capturing && stream) {
+      cudaGraph_t discarded = nullptr;
+      (void)cudaStreamEndCapture(stream, &discarded);
+      if (discarded) (void)cudaGraphDestroy(discarded);
+      capturing = false;
+    }
     if (stream) cudaStreamDestroy(stream);
   }
   int device_id() override { return dev_id; }
@@ -171,12 +182,26 @@ struct CudaBackend : Backend {
     }
     e = cudaMemset(p, 0, n);
     if (e != cudaSuccess) fail("cudaMemset", e);
+    {
+      std::lock_guard<std::mutex> lk(alloc_mu);
+      alloc_sizes[p] = n;
+    }
     used += n;
     return p;
   }
   void release(void* p) override {
     if (!p) return;
     bind_dev();
+    size_t sz = 0;
+    {
+      std::lock_guard<std::mutex> lk(alloc_mu);
+      const auto it = alloc_sizes.find(p);
+      if (it != alloc_sizes.end()) {
+        sz = it->second;
+        alloc_sizes.erase(it);
+      }
+    }
+    used = (used >= sz) ? (used - sz) : 0;
     cudaFree(p);
   }
   void upload(void* dst, const void* src, size_t bytes) override {
@@ -376,20 +401,33 @@ struct CudaBackend : Backend {
 #endif
   void graph_begin() override {
     bind_dev();
+    if (capturing && stream) {
+      cudaGraph_t discarded = nullptr;
+      (void)cudaStreamEndCapture(stream, &discarded);
+      if (discarded) (void)cudaGraphDestroy(discarded);
+      capturing = false;
+    }
     cudaError_t e = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
-    if (e != cudaSuccess) fail("cudaStreamBeginCapture", e);
+    if (e != cudaSuccess) {
+      capturing = false;
+      fail("cudaStreamBeginCapture", e);
+      return;
+    }
+    capturing = true;
   }
   void* graph_end() override {
     bind_dev();
+    capturing = false;
     cudaGraph_t graph = nullptr;
     cudaError_t e = cudaStreamEndCapture(stream, &graph);
     if (e != cudaSuccess) {
+      if (graph) (void)cudaGraphDestroy(graph);
       fail("cudaStreamEndCapture", e);
       return nullptr;
     }
     cudaGraphExec_t exec = nullptr;
     e = cudaGraphInstantiate(&exec, graph, 0);
-    cudaGraphDestroy(graph);
+    if (graph) (void)cudaGraphDestroy(graph);
     if (e != cudaSuccess) {
       fail("cudaGraphInstantiate", e);
       return nullptr;

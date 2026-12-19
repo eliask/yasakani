@@ -78,6 +78,60 @@ void upload_g4(void* dst, const void* src, size_t bytes) {
   if (e != cudaSuccess) throw std::runtime_error(std::string("EngineGemma4: weight upload failed: ") + cudaGetErrorString(e));
 }
 
+struct G4GraphCaptureGuard {
+  cudaStream_t st = nullptr;
+  bool capturing = false;
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+
+  explicit G4GraphCaptureGuard(cudaStream_t s) : st(s) {}
+
+  void begin(cudaStreamCaptureMode mode, const char* where) {
+    const cudaError_t e = cudaStreamBeginCapture(st, mode);
+    if (e != cudaSuccess) {
+      throw std::runtime_error(std::string(where) + ": cudaStreamBeginCapture failed: " + cudaGetErrorString(e));
+    }
+    capturing = true;
+  }
+
+  void end_and_instantiate(const char* where) {
+    capturing = false;
+    const cudaError_t ec = cudaStreamEndCapture(st, &graph);
+    if (ec != cudaSuccess) {
+      if (graph) { (void)cudaGraphDestroy(graph); graph = nullptr; }
+      throw std::runtime_error(std::string(where) + ": cudaStreamEndCapture failed: " + cudaGetErrorString(ec));
+    }
+    const cudaError_t ei = cudaGraphInstantiate(&exec, graph, 0);
+    if (graph) { (void)cudaGraphDestroy(graph); graph = nullptr; }
+    if (ei != cudaSuccess) {
+      exec = nullptr;
+      throw std::runtime_error(std::string(where) + ": cudaGraphInstantiate failed: " + cudaGetErrorString(ei));
+    }
+  }
+
+  cudaGraphExec_t release_exec() noexcept {
+    cudaGraphExec_t out = exec;
+    exec = nullptr;
+    return out;
+  }
+
+  ~G4GraphCaptureGuard() noexcept {
+    if (capturing && st) {
+      cudaGraph_t discarded = nullptr;
+      (void)cudaStreamEndCapture(st, &discarded);
+      if (discarded) (void)cudaGraphDestroy(discarded);
+    }
+    if (graph) {
+      (void)cudaGraphDestroy(graph);
+      graph = nullptr;
+    }
+    if (exec) {
+      (void)cudaGraphExecDestroy(exec);
+      exec = nullptr;
+    }
+  }
+};
+
 constexpr int G4_PIN_IDS = 0, G4_PIN_AM = 2048, G4_PIN_TI = 4096, G4_PIN_VT = 22528, G4_PIN_GT = 22800, G4_PIN_HB = 22900, G4_PIN_N = 23040;
 constexpr int G4_PINF_TV = 0, G4_PINF_NLL = 16384, G4_PINF_N = 18432;
 constexpr int G4_HEAD_NONE = 0, G4_HEAD_LAST = 1, G4_HEAD_ALL = 2;
@@ -136,7 +190,17 @@ uint16_t* EngineGemma4::vec(const std::string& name, size_t n, const Container* 
 
 EngineGemma4::EngineGemma4(const std::string& path, int max_ctx, int flags) : flags_(flags) {
   DevMemScope dm_scope(this);
-  cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking);
+  struct CtorCleanupGuard {
+    EngineGemma4* self = nullptr;
+    bool committed = false;
+    ~CtorCleanupGuard() noexcept {
+      if (!committed && self) self->release_resources();
+    }
+  } ctor_guard{this, false};
+  if (cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking) != cudaSuccess || !st_) {
+    st_ = nullptr;
+    throw std::runtime_error("EngineGemma4: cudaStreamCreateWithFlags failed");
+  }
 
   auto ienv = [](const char* k, int d) { const char* e = std::getenv(k); return (e && e[0]) ? std::atoi(e) : d; };
   edit_copy_ = ienv("YSKN_EDIT_COPY", 0) != 0;
@@ -357,9 +421,18 @@ EngineGemma4::EngineGemma4(const std::string& path, int max_ctx, int flags) : fl
   cudaMemcpy(d_smp_, &smp_p_, sizeof(Q35SmpParams), cudaMemcpyHostToDevice);
 
   d_wk_ = dz_g4<uint8_t>(128);
-  cudaMallocHost(&h_wk_, 4 * 128);
-  cudaMallocHost(&h_pin_, (size_t)G4_PIN_N * 4);
-  cudaMallocHost(&h_pinf_, (size_t)G4_PINF_N * 4);
+  if (cudaMallocHost(&h_wk_, 4 * 128) != cudaSuccess || !h_wk_) {
+    h_wk_ = nullptr;
+    throw std::runtime_error("EngineGemma4: cudaMallocHost(h_wk_) failed");
+  }
+  if (cudaMallocHost(&h_pin_, (size_t)G4_PIN_N * 4) != cudaSuccess || !h_pin_) {
+    h_pin_ = nullptr;
+    throw std::runtime_error("EngineGemma4: cudaMallocHost(h_pin_) failed");
+  }
+  if (cudaMallocHost(&h_pinf_, (size_t)G4_PINF_N * 4) != cudaSuccess || !h_pinf_) {
+    h_pinf_ = nullptr;
+    throw std::runtime_error("EngineGemma4: cudaMallocHost(h_pinf_) failed");
+  }
   {
     std::vector<G4KvPromoteEntry> ent;
     ent.reserve(nlayers_);
@@ -382,20 +455,29 @@ EngineGemma4::EngineGemma4(const std::string& path, int max_ctx, int flags) : fl
   size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
   std::fprintf(stderr, "[gemma4] %d layers loaded (50 sliding + 10 global K=V), LNORD %.2f GB, KV %.2f GB (%s), free %.1f / %.1f GB\n",
                nlayers_, lno_bytes_ / 1e9, kv_bytes / 1e9, "gl-rotg4+sl-bf16", fr / 1e9, tot / 1e9);
+  ctor_guard.committed = true;
 }
 
 EngineGemma4::~EngineGemma4() {
-  cudaStreamSynchronize(st_);
+  release_resources();
+}
+
+void EngineGemma4::release_resources() noexcept {
+  if (st_) (void)cudaStreamSynchronize(st_);
   drop_graphs();
   snap_free();
   steer_.clear();
-  if (steer_buf_) { cudaFree(steer_buf_); steer_buf_ = nullptr; }
-  for (auto& row : bdr_.sgraph) for (cudaGraphExec_t& ge : row) if (ge) { cudaGraphExecDestroy(ge); ge = nullptr; }
-  if (h_wk_) cudaFreeHost(h_wk_);
-  if (h_pin_) cudaFreeHost(h_pin_);
-  if (h_pinf_) cudaFreeHost(h_pinf_);
+  if (steer_buf_) { (void)cudaFree(steer_buf_); steer_buf_ = nullptr; }
+  for (auto& row : bdr_.sgraph) {
+    for (cudaGraphExec_t& ge : row) {
+      if (ge) { (void)cudaGraphExecDestroy(ge); ge = nullptr; }
+    }
+  }
+  if (h_wk_) { (void)cudaFreeHost(h_wk_); h_wk_ = nullptr; }
+  if (h_pin_) { (void)cudaFreeHost(h_pin_); h_pin_ = nullptr; }
+  if (h_pinf_) { (void)cudaFreeHost(h_pinf_); h_pinf_ = nullptr; }
   devmem_release(this);
-  cudaStreamDestroy(st_);
+  if (st_) { (void)cudaStreamDestroy(st_); st_ = nullptr; }
 }
 
 void EngineGemma4::drop_graphs() {
@@ -683,13 +765,13 @@ void EngineGemma4::run_pass(int M, bool advance, int head_mode, bool topk, bool 
                   + (smp_ ? (1 << 20) : 0) + (suppress_on_ ? (1 << 21) : 0);
   auto it = pgraph_.find(key);
   if (it == pgraph_.end()) {
-    cudaGraph_t g; cudaGraphExec_t ge;
-    cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal);
+    G4GraphCaptureGuard cg(st_);
+    cg.begin(cudaStreamCaptureModeThreadLocal, "EngineGemma4::run_pass");
     pass_body(M, advance, nlayers_, head_mode, topk, false);
-    cudaStreamEndCapture(st_, &g);
-    if (cudaGraphInstantiate(&ge, g, 0) != cudaSuccess) throw std::runtime_error("EngineGemma4: graph instantiate failed");
-    cudaGraphDestroy(g);
-    it = pgraph_.emplace(key, ge).first;
+    cg.end_and_instantiate("EngineGemma4::run_pass");
+    auto res = pgraph_.emplace(key, nullptr);
+    res.first->second = cg.release_exec();
+    it = res.first;
   }
   cudaGraphLaunch(it->second, st_);
 }
@@ -1233,6 +1315,7 @@ void EngineGemma4::snap_load_slot(int i) {
 
 void EngineGemma4::set_capture(const int* layers, int n) {
   if (n < 0 || (n > 0 && !layers)) throw std::runtime_error("EngineGemma4::set_capture: bad args");
+  DevMemScope dm_scope(this);
   drop_graphs();
   if (cap_) { cudaFree(cap_); cap_ = nullptr; }
   cap_layers_.assign(layers, layers + n);
@@ -1261,6 +1344,7 @@ void EngineGemma4::debug_hidden(const int32_t* ids, int n, int upto, int, float*
 }
 
 void EngineGemma4::set_suppress(const int32_t* ids, int n) {
+  DevMemScope dm_scope(this);
   drop_graphs();
   if (n <= 0 || !ids) { suppress_on_ = false; return; }
   if (!suppressed_) suppressed_ = dz_g4<uint8_t>((size_t)V_);
@@ -1424,13 +1508,12 @@ void EngineGemma4::prepare_wide(int max_rows) {
     wk_now_ = false;
     const int key = M * 64 + G4_HEAD_ALL * 8 + 2 + (smp_ ? (1 << 20) : 0) + (suppress_on_ ? (1 << 21) : 0);
     if (pgraph_.count(key)) continue;
-    cudaGraph_t g; cudaGraphExec_t ge;
-    cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal);
+    G4GraphCaptureGuard cg(st_);
+    cg.begin(cudaStreamCaptureModeThreadLocal, "EngineGemma4::prepare_wide");
     pass_body(M, false, nlayers_, G4_HEAD_ALL, true, false);
-    cudaStreamEndCapture(st_, &g);
-    if (cudaGraphInstantiate(&ge, g, 0) != cudaSuccess) throw std::runtime_error("prepare_wide: instantiate failed");
-    cudaGraphDestroy(g);
-    pgraph_.emplace(key, ge);
+    cg.end_and_instantiate("EngineGemma4::prepare_wide");
+    auto res = pgraph_.emplace(key, nullptr);
+    res.first->second = cg.release_exec();
   }
 }
 
@@ -1797,12 +1880,11 @@ void EngineGemma4::bdraft_step(int n_ctx, int pos_ctx, int draft, int use_graph)
   if (!use_graph) { body(); return; }
   cudaGraphExec_t& ge = bdr_.sgraph[n_ctx][draft];
   if (!ge) {
-    cudaGraph_t g;
-    cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal);
+    G4GraphCaptureGuard cg(st_);
+    cg.begin(cudaStreamCaptureModeThreadLocal, "EngineGemma4::bdraft_step");
     body();
-    cudaStreamEndCapture(st_, &g);
-    if (cudaGraphInstantiate(&ge, g, 0) != cudaSuccess) throw std::runtime_error("bdraft_step: graph instantiate failed");
-    cudaGraphDestroy(g);
+    cg.end_and_instantiate("EngineGemma4::bdraft_step");
+    ge = cg.release_exec();
   }
   cudaGraphLaunch(ge, st_);
 }

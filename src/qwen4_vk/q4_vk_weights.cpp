@@ -590,6 +590,7 @@ void q4_vk_alloc_scratch(yskn_vk::rt::Context& ctx, Q4VkModelWeights& m, int max
   sc.ple_ctx2 = ha(2u * sizeof(int32_t));
   sc.mrope_pos3 = ha(3u * T * sizeof(int32_t));
   sc.vis_pos_idx = ha(T * sizeof(int32_t));
+  sc.hidden_out = ha(T * kH * sizeof(float));
   sc.suppress_bits = ha(static_cast<size_t>(kSuppressWords) * sizeof(uint32_t));
   sc.suppress_active = prev_suppress_active;
   if (sc.suppress_bits.mapped()) {

@@ -15,8 +15,8 @@ if errorlevel 1 (
   echo build.cmd: cl.exe is not on the path. Open the "x64 Native Tools Command Prompt for VS 2022" and run it again.
   exit /b 1
 )
-set CLFLAGS=/nologo /std:c++17 /utf-8 /O2 /MD /EHsc /arch:AVX2 /openmp /fp:precise /W3 /wd4996 /I"%SRC%.." /I"%SRC%..\..\third_party"
-set HOST_SRCS="%SRC%ink2_engine.cpp" "%SRC%ink2_selftest.cpp" "%SRC%ink2_emu.cpp" "%SRC%ink2_tree.cpp" "%SRC%ink2_dflash2.cpp" "%SRC%ink2_accept.cpp" "%SRC%ink2_loader.cpp"
+set CLFLAGS=/nologo /std:c++17 /utf-8 /O2 /MD /EHsc /arch:AVX2 /openmp /fp:precise /W3 /wd4996 /I"%SRC%.." /I"%SRC%..\..\include" /I"%SRC%..\..\third_party"
+set HOST_SRCS="%SRC%ink2_engine.cpp" "%SRC%ink2_selftest.cpp" "%SRC%ink2_emu.cpp" "%SRC%ink2_tree.cpp" "%SRC%ink2_dflash2.cpp" "%SRC%ink2_accept.cpp" "%SRC%ink2_loader.cpp" "%SRC%ink2_v2_adapter.cpp" "%SRC%..\v2\v2_capi.cpp"
 if "%1"=="host" goto host
 if "%1"=="cuda" goto cuda
 echo usage: build.cmd cuda^|host
@@ -24,7 +24,7 @@ exit /b 2
 
 :host
 if not exist "%OUT%\host" mkdir "%OUT%\host"
-cl %CLFLAGS% /LD %HOST_SRCS% /Fo"%OUT%\host\\" /Fe"%OUT%\ink2_host.dll" /link /IMPLIB:"%OUT%\host\ink2_host.lib"
+cl %CLFLAGS% /LD /DYSKN_V2_BUILD /DYSKN_V2_EXTERNAL_ONLY /DYSKN_V2_NO_CUDA %HOST_SRCS% /Fo"%OUT%\host\\" /Fe"%OUT%\ink2_host.dll" /link /IMPLIB:"%OUT%\host\ink2_host.lib"
 if errorlevel 1 exit /b 1
 echo built %OUT%\ink2_host.dll
 exit /b 0
@@ -61,11 +61,12 @@ if errorlevel 1 exit /b 1
 rem the fast kernels (ink2_fast.cu, default -fmad=true)
 %NVCC% -c -O3 %INK2_ARCHS% -std=c++17 %NVINC% -Xcompiler "/MD,/EHsc,/O2,/utf-8,/wd4996,/wd4819,/Zc:preprocessor" "%SRC%ink2_fast.cu" -o "%OUT%\cuda\ink2_fast.obj"
 if errorlevel 1 exit /b 1
-cl %CLFLAGS% %CUDAINC% /c /DINK2_WITH_CUDA /DINK2_WITH_VISION /DINK2_WITH_STEER %HOST_SRCS% /Fo"%OUT%\cuda\\"
+cl %CLFLAGS% %CUDAINC% /c /DINK2_WITH_CUDA /DINK2_WITH_VISION /DINK2_WITH_STEER /DYSKN_V2_BUILD /DYSKN_V2_EXTERNAL_ONLY %HOST_SRCS% /Fo"%OUT%\cuda\\"
 if errorlevel 1 exit /b 1
 link /nologo /DLL /OUT:"%OUT%\yskn_inkling2.dll" /IMPLIB:"%OUT%\cuda\yskn_inkling2.lib" ^
   "%OUT%\cuda\ink2_engine.obj" "%OUT%\cuda\ink2_selftest.obj" "%OUT%\cuda\ink2_emu.obj" ^
   "%OUT%\cuda\ink2_tree.obj" "%OUT%\cuda\ink2_dflash2.obj" "%OUT%\cuda\ink2_accept.obj" "%OUT%\cuda\ink2_loader.obj" ^
+  "%OUT%\cuda\ink2_v2_adapter.obj" "%OUT%\cuda\v2_capi.obj" ^
   "%OUT%\cuda\ink2_cuda.obj" "%OUT%\cuda\ink2_micro.obj" "%OUT%\cuda\ink2_vision.obj" "%OUT%\cuda\ink2_fast.obj" ^
   "%OUT%\cuda\ink2_tree_gpu.obj" "%OUT%\cuda\steer_hook.obj" %TCOBJ% %CUDART% /NODEFAULTLIB:LIBCMT
 if errorlevel 1 exit /b 1

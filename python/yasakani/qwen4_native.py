@@ -18,6 +18,20 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 try:
+    from .env_config import get_env as _get_env
+except ImportError:
+    try:
+        from yasakani.env_config import get_env as _get_env  # type: ignore[import-not-found]
+    except Exception:
+        def _get_env(canonical: str, *legacy: str, env: Any = None, default: Optional[str] = None) -> Optional[str]:
+            src = os.environ if env is None else env
+            for name in (canonical, *legacy):
+                raw = src.get(name)
+                if raw is not None and str(raw).strip() != "":
+                    return str(raw)
+            return default
+
+try:
     from ._native import (
         YasakaniError as _BaseError,
         _ensure_wsl_ptxjit_preloaded as _nat_ensure_wsl_ptxjit,
@@ -45,7 +59,7 @@ except ImportError:
             if not p_sys.startswith("linux"):
                 return None
             env = os.environ if environ is None else environ
-            if (env.get("YASAKANI_WSL_PRELOAD_PTXJIT") or "").strip().lower() in ("0", "false", "no", "off"):
+            if (_get_env("YSKN_WSL_PRELOAD_PTXJIT", "YASAKANI_WSL_PRELOAD_PTXJIT", env=env) or "").strip().lower() in ("0", "false", "no", "off"):
                 return None
             try:
                 root = Path(drivers_dir)
@@ -77,6 +91,10 @@ except ImportError:
 
 class Qwen4Error(_BaseError):
     """Engine or C ABI error raised by the Qwen4 native runtime."""
+
+    def __init__(self, message: str, *, status: Optional[int] = None):
+        super().__init__(message)
+        self.status = status
 
 
 # ---- Constants matching qwen4_capi.h --------------------------------------------------------------------------------
@@ -378,6 +396,11 @@ SUPPRESS_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     "yskn_q4_set_suppress": ([P, C.POINTER(I32), I32], I32),
 }
 
+CLEF_SIGNATURES: Dict[str, Tuple[list[Any], Any]] = {
+    "yskn_q4_prefill_hidden": ([P, C.POINTER(I32), I32, C.POINTER(F32), I64, C.POINTER(I32)], I32),
+    "yskn_qwen4_prefill_pointer": ([P, C.POINTER(I32), I32, C.POINTER(I32), I32, C.POINTER(F32), I32], I32),
+}
+
 # Additive selfcheck v2 verification C ABI extensions (bound optionally so legacy 31-export DLLs
 # keep supports_verify_nll=False / supports_verify_batch_logits=False and trigger Python fallbacks).
 VERIFY_SIGNATURES: Dict[str, Tuple[list, Any]] = {
@@ -450,8 +473,8 @@ def _is_rocm_environment(environ: Optional[Dict[str, str]] = None, plat: Optiona
     for var in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
         if var in env and (env.get(var) or "").strip():
             return True
-    for var in ("YASAKANI_ROCM_SMI", "YASAKANI_AMD_SMI"):
-        v = (env.get(var) or "").strip()
+    for canon, legacy in (("YSKN_ROCM_SMI", "YASAKANI_ROCM_SMI"), ("YSKN_AMD_SMI", "YASAKANI_AMD_SMI")):
+        v = (_get_env(canon, legacy, env=env) or "").strip()
         if v and v.lower() != "none":
             return True
     import shutil as _shutil
@@ -519,10 +542,10 @@ def _candidate_paths(
         _add_hint(explicit)
         return out
 
-    q4_env = (env.get("YASAKANI_QWEN4_DLL") or "").strip()
+    q4_env = (_get_env("YSKN_QWEN4_DLL", "YASAKANI_QWEN4_DLL", env=env) or "").strip()
     if q4_env:
         _add_hint(q4_env)
-    main_env = (env.get("YASAKANI_DLL") or "").strip()
+    main_env = (_get_env("YSKN_DLL", "YASAKANI_DLL", env=env) or "").strip()
     if main_env:
         _add_hint(main_env)
 
@@ -668,6 +691,7 @@ class Qwen4NativeLib:
             STEER_TEST_SIGNATURES,
             SUPPRESS_SIGNATURES,
             VERIFY_SIGNATURES,
+            CLEF_SIGNATURES,
         ):
             for name, (argtypes, restype) in sig_map.items():
                 f = getattr(self.dll, name, None)
@@ -687,6 +711,18 @@ class Qwen4NativeLib:
     @property
     def supports_truncate(self) -> bool:
         return "yskn_q4_truncate" in self.fn
+
+    def _supports_clef(self, symbol: str, flag: str) -> bool:
+        # A backend can export an ABI-compatible stub returning ERR_UNSUPPORTED.
+        return symbol in self.fn and flag in {tok.strip() for tok in self.build_info().split(";")}
+
+    @property
+    def supports_prefill_hidden(self) -> bool:
+        return self._supports_clef("yskn_q4_prefill_hidden", "prefill_hidden=1")
+
+    @property
+    def supports_clef_pointer(self) -> bool:
+        return self._supports_clef("yskn_qwen4_prefill_pointer", "prefill_pointer=1")
 
     @property
     def supports_cancel(self) -> bool:
@@ -777,6 +813,13 @@ class Qwen4NativeLib:
         if isinstance(raw, int):
             raw = C.string_at(raw)
         return raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+
+
+def _clef_indices(values: Sequence[int] | Sequence[Sequence[int]] | np.ndarray) -> np.ndarray:
+    arr = np.asarray(values)
+    if arr.dtype.kind not in "iu" or np.any(arr < 0) or np.any(arr > 0x7fffffff):
+        raise ValueError("expected nonnegative int32 Clef indices")
+    return np.ascontiguousarray(arr, dtype=np.int32)
 
 
 def _i32_ptr(arr: np.ndarray) -> Any:
@@ -944,13 +987,15 @@ class Qwen4Engine:
 
     def _check(self, rc: int, op: str, *, recover: bool = False) -> None:
         if rc != STATUS_OK:
-            # A failed native call leaves a state that keep_after_disconnect will not keep.  The exception: step_draft refused
-            # because the cancel flag was already set (qwen4_capi.cpp checks it before the round and changes nothing).
-            if not (rc == STATUS_ERR_CANCELLED and op == "yskn_q4_step_draft"):
+            # A pre-entry cancellation and a missing frontier both refuse the operation
+            # before touching native state. Neither clears a pre-existing failure.
+            cancelled_before_entry = rc == STATUS_ERR_CANCELLED and op == "yskn_q4_step_draft"
+            missing_frontier = rc == STATUS_ERR_UNSUPPORTED and op == "yskn_q4_get_logits"
+            if not (cancelled_before_entry or missing_frontier):
                 self._doubtful = True
             detail = self.lib.last_error()
             msg = f"{op} failed (code {rc})" + (f": {detail}" if detail else "")
-            error = Qwen4Error(msg)
+            error = Qwen4Error(msg, status=rc)
             if recover:
                 self._reset_after_error(error)
             raise error
@@ -1010,6 +1055,10 @@ class Qwen4Engine:
     @property
     def supports_verify_batch_logits(self) -> bool:
         return self.lib.supports_verify_batch_logits
+
+    @property
+    def supports_prefill_hidden(self) -> bool:
+        return self.lib.supports_prefill_hidden
 
     def suppressed_count(self) -> int:
         return len(self._suppress_ids)
@@ -1482,9 +1531,54 @@ class Qwen4Engine:
 
     def prefill(self, ids: Sequence[int] | np.ndarray) -> int:
         """Feed ``ids`` into the engine starting from the current position; return greedy next token."""
+        return self._prefill_ids(ids, "yskn_q4_prefill")
+
+    @property
+    def supports_clef_pointer(self) -> bool:
+        return self.lib.supports_clef_pointer
+
+    def clef_pointer_scores(self, ids: Sequence[int], spans: Sequence[Sequence[int]]) -> np.ndarray:
+        """Capture a fresh document's pre-softmax attention; no generation state is shared."""
+        op = "yskn_qwen4_prefill_pointer"
+        if not self.supports_clef_pointer:
+            raise Qwen4Error(f"this Qwen4 library does not support {op}")
+        tokens = _clef_indices(ids)
+        bounds = _clef_indices(spans)
+        if tokens.ndim != 1 or not 1 <= tokens.size <= min(self.max_ctx, 16384):
+            raise ValueError("invalid Clef input length")
+        if bounds.ndim != 2 or bounds.shape[1] != 2 or not 2 <= len(bounds) <= 33:
+            raise ValueError("expected a source and 1 to 32 query spans")
+        first, stop = map(int, bounds[0])
+        n = len(bounds) - 1
+        if not 0 <= first < stop <= len(tokens) or n * (stop - first) > 32768:
+            raise ValueError("invalid Clef pointer source size")
+        output = np.empty((160, n, 4, stop - first), dtype=np.float32)
+        with self._lock:
+            self._need_open()
+            self._reset_locked()
+            try:
+                rc = self._f[op](self._handle, _i32_ptr(tokens), int(tokens.size), _i32_ptr(bounds),
+                                 len(bounds), _f32_ptr(output), int(output.size))
+                self._check(int(rc), op)
+            finally:
+                self._reset_locked()
+        return output
+
+    def prefill_hidden(self, ids: Sequence[int] | np.ndarray) -> np.ndarray:
+        """Feed ``ids`` like :meth:`prefill`; return every token's final hidden state ``[len(ids), 2048]`` (FP32)."""
+        if not self.supports_prefill_hidden:
+            raise Qwen4Error("this Qwen4 engine library does not export yskn_q4_prefill_hidden")
+        tokens = _clef_indices(ids)
+        if tokens.ndim != 1 or not 1 <= tokens.size <= min(self.max_ctx, 16384):
+            raise ValueError("invalid Clef hidden prefill length")
+        hidden = np.empty((tokens.size, HIDDEN_SIZE), dtype=np.float32)
+        self._prefill_ids(tokens, "yskn_q4_prefill_hidden", _f32_ptr(hidden), int(hidden.size))
+        return hidden
+
+    def _prefill_ids(self, ids: Sequence[int] | np.ndarray, op: str, *outputs: Any) -> int:
         arr = np.ascontiguousarray(np.asarray(ids, dtype=np.int32).ravel())
         if arr.size == 0:
-            raise ValueError("prefill requires at least one token ID")
+            raise ValueError(f"{op.removeprefix('yskn_q4_')} requires at least one token ID")
         with self._lock:
             self._need_open()
             if len(self._fed_ids) + int(arr.size) > self.max_ctx:
@@ -1493,8 +1587,8 @@ class Qwen4Engine:
                 )
             nxt = C.c_int32(0)
             try:
-                rc = int(self._f["yskn_q4_prefill"](self._handle, _i32_ptr(arr), int(arr.size), C.byref(nxt)))
-                self._check(rc, "yskn_q4_prefill")
+                rc = int(self._f[op](self._handle, _i32_ptr(arr), int(arr.size), *outputs, C.byref(nxt)))
+                self._check(rc, op)
             except Exception as error:
                 self._reset_after_error(error)
                 raise
@@ -1652,7 +1746,16 @@ class Qwen4Engine:
         k = len(cand.tokens)
         if k == len(ids):
             if self._last_pred is None or (self._suppress_set and int(self._last_pred) in self._suppress_set):
-                lg = self.get_logits(copy=False)
+                try:
+                    lg = self.get_logits(copy=False)
+                except Qwen4Error as ex:
+                    if ex.status != STATUS_ERR_UNSUPPORTED:
+                        raise
+                    k -= 1
+                    if not self.truncate(k):
+                        self.reset()
+                        k = 0
+                    return self.prefill(ids[k:]), k
                 self._last_pred = int(np.argmax(lg))
             cache.stats["exact_hits"] += 1
             return int(self._last_pred), k
@@ -1662,7 +1765,7 @@ class Qwen4Engine:
         """After a request whose client went away: True when the conversation held now can stay in the engine for the next
         request (which then continues it, rolls it back or saves it like any other), False when the caller must reset.
 
-        It stays only when it is text, no native call failed since the last reset or restore (``_doubtful``), the native
+        It stays only when it is text, no call left state in doubt since the last reset or restore (``_doubtful``), the native
         position equals the tokens read (``_fed_ids``) and ``yskn_q4_truncate`` to the current position succeeds: that call
         clears the native cancel flag without changing the state, and the position is read again after it.  Every native call
         that changes the state either completes (and ``_fed_ids`` follows it) or fails (``_doubtful``, and usually
@@ -1715,7 +1818,10 @@ class Qwen4Engine:
             return True
 
     def get_logits(self, *, copy: bool = True) -> np.ndarray:
-        """Retrieve FP32 logits ``[vocab_size]`` for the most recent prefill/step."""
+        """Retrieve FP32 logits ``[vocab_size]`` for the current frontier.
+
+        Raises :class:`Qwen4Error` with ``STATUS_ERR_UNSUPPORTED`` when the state has no logits.
+        """
         with self._lock:
             self._need_open()
             rc = int(self._f["yskn_q4_get_logits"](self._handle, _f32_ptr(self._logits_buf), int(self.vocab_size)))

@@ -228,6 +228,9 @@ void launch_q4_gdn_m1_fused_q8_hip(
 #endif
 
 // ---- Qwen Sparse Attention + Indexer + RotG4-256 (`q4_qsa_rotg4.cu`) ----
+void launch_q4_qsa_pointer(const float* q, const uint16_t* k_bf16, Q4RotG4Layer rotg4, int max_ctx,
+                           int source, int width, int taps, int taps_per_head, float* scores, cudaStream_t s);
+
 struct Q4QsaRingSnapshot {
   int32_t* tags = nullptr;
   uint16_t* keys = nullptr;

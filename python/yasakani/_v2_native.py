@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes as C
+import json
 from ctypes import c_char as char
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -249,11 +250,97 @@ def make_open_params(
     return params, tuple(keepalive)
 
 
+_QWEN4_MAGICS = (b"YQK4", b"YQ4\x00")
+
+
+def _read_magic4(path: Path) -> bytes:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(4)
+    except OSError:
+        return b""
+
+
+def _arch_from_manifest(folder: Path) -> Optional[str]:
+    mf = folder / "yasakani.json"
+    if not mf.is_file():
+        return None
+    try:
+        data = json.loads(mf.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    arch = data.get("architecture")
+    return str(arch).strip().lower() if arch else None
+
+
+def _detect_v2_family(family: Optional[str], model_path: Optional[str | Path]) -> str:
+    if family is not None and str(family).strip():
+        fam = str(family).strip().lower()
+        if fam in ("qwen4", "qwen4_moe", "qwen4_moe_text"):
+            return "qwen4"
+        if fam == "inkling2":
+            return "inkling2"
+        return "default"
+    if model_path is None:
+        return "default"
+    p = Path(model_path)
+    if p.is_file():
+        if _read_magic4(p) in _QWEN4_MAGICS:
+            return "qwen4"
+        arch = _arch_from_manifest(p.parent)
+        if arch == "inkling2":
+            return "inkling2"
+        if arch in ("qwen4", "qwen4_moe", "qwen4_moe_text"):
+            return "qwen4"
+        return "default"
+    if p.is_dir():
+        arch = _arch_from_manifest(p)
+        if arch == "inkling2":
+            return "inkling2"
+        if arch in ("qwen4", "qwen4_moe", "qwen4_moe_text"):
+            return "qwen4"
+        try:
+            for cand in sorted(p.iterdir()):
+                if cand.is_file() and cand.suffix.lower() in (".yskn", ".yq4") and _read_magic4(cand) in _QWEN4_MAGICS:
+                    return "qwen4"
+        except OSError:
+            pass
+    return "default"
+
+
+def find_v2_library(
+    path: Optional[str] = None,
+    *,
+    family: Optional[str] = None,
+    model_path: Optional[str | Path] = None,
+) -> Path:
+    """Resolve the native v2 shared library for ``qwen4``, ``inkling2``, or the default engine."""
+    target = _detect_v2_family(family, model_path)
+    if target == "qwen4":
+        from . import qwen4_native
+
+        return qwen4_native.find_qwen4_library(path)
+    if target == "inkling2":
+        from . import inkling2
+
+        return inkling2.find_dll(path)
+    return find_library(path)
+
+
 class V2NativeLib:
     """Loaded `yskn` library with typed `yskn_v2_*` bindings and safe control-plane helpers."""
 
-    def __init__(self, path: Optional[str] = None, *, strict_version: bool = True) -> None:
-        self.path: Path = find_library(path)
+    def __init__(
+        self,
+        path: Optional[str] = None,
+        *,
+        strict_version: bool = True,
+        family: Optional[str] = None,
+        model_path: Optional[str | Path] = None,
+    ) -> None:
+        self.path: Path = find_v2_library(path, family=family, model_path=model_path)
         pci_bus_order()
         _ensure_wsl_ptxjit_preloaded()
         try:

@@ -316,5 +316,46 @@ class TestV2NativeLiveLibrary(unittest.TestCase):
             self.lib.open("")
 
 
+class TestV2MultiDllResolver(unittest.TestCase):
+    def test_find_v2_library_dispatches_across_all_three_families(self) -> None:
+        import json
+        import tempfile
+        from unittest import mock
+
+        q4_path = Path("/mock/yskn_qwen4.dll")
+        ink_path = Path("/mock/yskn_inkling2.dll")
+        def_path = Path("/mock/yskn.dll")
+
+        with mock.patch("yasakani.qwen4_native.find_qwen4_library", return_value=q4_path) as m_q4, \
+                mock.patch("yasakani.inkling2.find_dll", return_value=ink_path) as m_ink, \
+                mock.patch.object(v2, "find_library", return_value=def_path) as m_def:
+            self.assertEqual(v2.find_v2_library(family="qwen4"), q4_path)
+            self.assertEqual(v2.find_v2_library(family="inkling2"), ink_path)
+            self.assertEqual(v2.find_v2_library(family="qwen35"), def_path)
+            self.assertEqual(v2.find_v2_library(), def_path)
+            self.assertEqual(m_q4.call_count, 1)
+            self.assertEqual(m_ink.call_count, 1)
+            self.assertEqual(m_def.call_count, 2)
+
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                # YQK4 file detection -> qwen4 resolver
+                yqk4 = root / "model.yskn"
+                yqk4.write_bytes(b"YQK4" + b"\x00" * 16)
+                self.assertEqual(v2.find_v2_library(model_path=yqk4), q4_path)
+
+                # yasakani.json inkling2 detection -> inkling2 resolver
+                ink_dir = root / "ink"
+                ink_dir.mkdir()
+                (ink_dir / "yasakani.json").write_text(json.dumps({"architecture": "inkling2"}), encoding="utf-8")
+                self.assertEqual(v2.find_v2_library(model_path=ink_dir), ink_path)
+
+                # Plain folder -> default resolver
+                plain_dir = root / "q35"
+                plain_dir.mkdir()
+                (plain_dir / "yasakani.json").write_text(json.dumps({"model_id": "q35"}), encoding="utf-8")
+                self.assertEqual(v2.find_v2_library(model_path=plain_dir), def_path)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -256,7 +256,12 @@ class Qwen4EngineAdapter:
                         else np.ascontiguousarray(np.concatenate(embeds_list, axis=0))
                     )
                 finally:
-                    if getattr(self._vision, "auto_unload", False) and getattr(eng, "vision_loaded", False):
+                    if getattr(self._vision, "auto_unload", False) and getattr(self._vision, "backend", "cuda") == "vk-mtmd":
+                        try:
+                            self._vision.unload_external()       # --vision-backend vk-mtmd: the Vulkan mtmd encoder
+                        except Exception:
+                            pass
+                    elif getattr(self._vision, "auto_unload", False) and getattr(eng, "vision_loaded", False):
                         try:
                             eng.unload_vision()
                         except Exception:

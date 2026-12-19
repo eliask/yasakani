@@ -55,6 +55,19 @@ inline int32_t map_exception(const std::exception& ex) {
   return YSKN_Q4_ERR_INTERNAL;
 }
 
+int32_t check_clef_input(yskn_q4_engine* e, const int32_t* ids, int32_t n, float* out) {
+  clear_err();
+  if (!e || !e->eng || !ids || !out || n <= 0 || n > 16384 || e->eng->hidden_size() != 2048)
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid Clef prefill arguments");
+  if (n > std::min(e->eng->max_ctx(), 16384) - e->eng->position())
+    return set_err(YSKN_Q4_ERR_CTX_FULL, "Clef prefill exceeds max_ctx");
+  for (int i = 0; i < n; ++i) {
+    if (ids[i] < 0 || ids[i] >= e->eng->vocab_size())
+      return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid Clef token ID");
+  }
+  return YSKN_Q4_OK;
+}
+
 }  // namespace
 
 extern "C" {
@@ -140,6 +153,43 @@ YSKN_Q4_API int32_t yskn_q4_prefill(yskn_q4_engine* e,
   }
 }
 
+YSKN_Q4_API int32_t yskn_q4_prefill_hidden(yskn_q4_engine* e, const int32_t* ids, int32_t n_ids,
+                                           float* out_hidden, int64_t out_capacity, int32_t* out_next_tok) {
+  const int32_t rc = check_clef_input(e, ids, n_ids, out_hidden);
+  if (rc != YSKN_Q4_OK) return rc;
+  if (out_capacity < int64_t(n_ids) * e->eng->hidden_size())
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Clef hidden output buffer too small");
+  try {
+    const cudaError_t err = cudaSetDevice(e->device);
+    if (err != cudaSuccess) return set_err(YSKN_Q4_ERR_CUDA, cudaGetErrorString(err));
+    e->eng->clear_cancel();
+    const int32_t next = e->eng->prefill(std::vector<int32_t>(ids, ids + n_ids), nullptr, out_hidden);
+    if (out_next_tok) *out_next_tok = next;
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_qwen4_prefill_pointer(yskn_q4_engine* e, const int32_t* ids, int32_t n_tokens,
+                                               const int32_t* spans, int32_t n_spans, float* out, int32_t out_floats) {
+  const int32_t rc = check_clef_input(e, ids, n_tokens, out);
+  if (rc != YSKN_Q4_OK) return rc;
+  if (!spans || n_spans < 2 || n_spans > 33)
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Expected a source and 1 to 32 Clef queries");
+  try {
+    const cudaError_t err = cudaSetDevice(e->device);
+    if (err != cudaSuccess) return set_err(YSKN_Q4_ERR_CUDA, cudaGetErrorString(err));
+    e->eng->clear_cancel();
+    e->eng->prefill_pointer(ids, n_tokens, spans, n_spans, out, out_floats);
+    return YSKN_Q4_OK;
+  } catch (const std::invalid_argument& ex) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, ex.what());
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
 YSKN_Q4_API int32_t yskn_q4_step(yskn_q4_engine* e,
                                  int32_t tok_id,
                                  int32_t use_graph,
@@ -194,7 +244,10 @@ YSKN_Q4_API int32_t yskn_q4_get_logits(yskn_q4_engine* e,
   try {
     cudaSetDevice(e->device);
     std::vector<float> tmp;
-    e->eng->get_logits(tmp);
+    if (!e->eng->get_logits(tmp)) {
+      return set_err(YSKN_Q4_ERR_UNSUPPORTED,
+                     "Frontier logits are unavailable at the current position. Run a forward pass first.");
+    }
     std::memcpy(out_logits, tmp.data(), size_t(e->eng->vocab_size()) * sizeof(float));
     return YSKN_Q4_OK;
   } catch (const std::exception& ex) {
@@ -409,9 +462,11 @@ YSKN_Q4_API const char* yskn_q4_build_info(void) {
 #if defined(YSKN_HIP) || defined(__HIP_PLATFORM_AMD__)
   return "abi=1;arch=qwen4;backend=hip_amd;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1";
 #elif defined(YSKN_FORCE_AMD_SIM_PATH)
-  return "abi=1;arch=qwen4;backend=cuda;sim=amd_rdna_wave32_64k;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1";
+  return "abi=1;arch=qwen4;backend=cuda;sim=amd_rdna_wave32_64k;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1;"
+         "prefill_hidden=1;prefill_pointer=1";
 #elif defined(YSKN_FORCE_SM70_PATH)
-  return "abi=1;arch=qwen4;backend=cuda;sim=v100_sm70;smem_cap=98304;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1";
+  return "abi=1;arch=qwen4;backend=cuda;sim=v100_sm70;smem_cap=98304;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1;"
+         "prefill_hidden=1;prefill_pointer=1";
 #else
   static const std::string info = []() -> std::string {
 #ifdef CUDART_VERSION
@@ -454,7 +509,8 @@ YSKN_Q4_API const char* yskn_q4_build_info(void) {
     return "abi=1;arch=qwen4;cuda=" + cuda_ver +
            ";sm=" + sm_str +
            ";pdl=" + (has_pdl ? "1" : "0") +
-           ";rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1";
+           ";rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1;"
+           "prefill_hidden=1;prefill_pointer=1";
   }();
   return info.c_str();
 #endif

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ._native import YasakaniError
+from .env_config import get_env
 
 
 @dataclass(frozen=True)
@@ -148,7 +149,7 @@ def sanitize_steer_spec(raw: str) -> str:
 
 
 def steer_specs_from_args(args: Any) -> Tuple[str, ...]:
-    """Resolve repeatable ``--steer`` CLI options or ``$YASAKANI_STEER`` (separated by ``;`` or newline)."""
+    """Resolve repeatable ``--steer`` CLI options or ``$YSKN_STEER`` / ``$YASAKANI_STEER`` (separated by ``;`` or newline)."""
     given = getattr(args, "steer", None)
     if given:
         out: List[str] = []
@@ -158,7 +159,7 @@ def steer_specs_from_args(args: Any) -> Tuple[str, ...]:
                 raise YasakaniError("--steer specification must not be empty")
             out.append(txt)
         return tuple(out)
-    env_val = (os.environ.get("YASAKANI_STEER") or "").strip()
+    env_val = (get_env("YSKN_STEER", "YASAKANI_STEER") or "").strip()
     if not env_val:
         return ()
     # Never split on `:` because `:scale=...` uses colons for inline options.

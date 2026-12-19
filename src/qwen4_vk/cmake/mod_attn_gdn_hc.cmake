@@ -42,6 +42,7 @@ set(Q4_VK_MOD2_SHADERS
   "${Q4_VK_ROOT}/shaders/qsa/qsa_idx_topk512.comp"
   "${Q4_VK_ROOT}/shaders/qsa/qsa_attn_split_rotg4.comp"
   "${Q4_VK_ROOT}/shaders/qsa/qsa_attn_split_bf16.comp"
+  "${Q4_VK_ROOT}/shaders/qsa/qsa_pointer.comp"
   "${Q4_VK_ROOT}/shaders/qsa/qsa_attn_combine.comp"
   "${Q4_VK_ROOT}/shaders/qsa/qsa_verify_snap.comp"
   "${Q4_VK_ROOT}/shaders/qsa/qsa_verify_restore_ring.comp"

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 the YASAKANI authors
 //
 // Native Vulkan Qwen4-35B-A3B C99 ABI Implementation (`libyskn_qwen4.so`).
-// Exports all 42 `YSKN_Q4_API` symbols matching `include/yskn_qwen4_abi.h` and `runtime/yskn_qwen4.map`.
+// Exports the `YSKN_Q4_API` symbols in `include/yskn_qwen4_abi.h` and `runtime/yskn_qwen4.map`.
 // Zero CUDA/HIP dependencies.
 #include "../../include/yskn_qwen4_abi.h"
 #include "engine_qwen4_vk.hpp"
@@ -151,6 +151,56 @@ YSKN_Q4_API int32_t yskn_q4_prefill(yskn_q4_engine* e,
     std::vector<int32_t> v(ids, ids + n_ids);
     const int32_t nxt = e->eng->prefill(v, nullptr);
     if (out_next_tok) *out_next_tok = nxt;
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_prefill_hidden(yskn_q4_engine* e,
+                                           const int32_t* ids,
+                                           int32_t n_ids,
+                                           float* out_hidden,
+                                           int64_t out_capacity,
+                                           int32_t* out_next_tok) {
+  clear_err();
+  if (!e || !e->eng || !ids || n_ids <= 0 || n_ids > 16384 || !out_hidden ||
+      out_capacity < static_cast<int64_t>(n_ids) * e->eng->hidden_size()) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid prefill_hidden arguments");
+  }
+  if (n_ids > std::min(e->eng->max_ctx(), 16384) - e->eng->position()) {
+    return set_err(YSKN_Q4_ERR_CTX_FULL, "Clef prefill exceeds max_ctx");
+  }
+  for (int i = 0; i < n_ids; ++i) {
+    if (ids[i] < 0 || ids[i] >= e->eng->vocab_size())
+      return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid Clef token ID");
+  }
+  try {
+    e->eng->clear_cancel();
+    std::vector<int32_t> v(ids, ids + n_ids);
+    const int32_t nxt = e->eng->prefill(v, nullptr, out_hidden);
+    if (out_next_tok) *out_next_tok = nxt;
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_qwen4_prefill_pointer(yskn_q4_engine* e,
+                                               const int32_t* ids,
+                                               int32_t n_tokens,
+                                               const int32_t* spans,
+                                               int32_t n_spans,
+                                               float* out,
+                                               int32_t out_floats) {
+  clear_err();
+  if (!e || !e->eng || !ids || n_tokens <= 0 || n_tokens > 16384 ||
+      !spans || n_spans < 2 || n_spans > 33 || !out) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid prefill_pointer arguments");
+  }
+  try {
+    e->eng->clear_cancel();
+    e->eng->prefill_pointer(ids, n_tokens, spans, n_spans, out, out_floats);
     return YSKN_Q4_OK;
   } catch (const std::exception& ex) {
     return map_exception(ex);

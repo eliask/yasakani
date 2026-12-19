@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from ._native import YasakaniError
+from .env_config import get_env
 from .models_catalog import build_loop_adapter_projection
 
 _LOOP_PROJ: Dict[str, Any] = build_loop_adapter_projection()
@@ -84,10 +85,10 @@ def default_loop_omega(passes: int, *, arch: str = "qwen35") -> float:
 
 
 def parse_loop_passes(raw, *, env: bool = True) -> int:
-    """Parse ``--loop`` / ``$YASAKANI_LOOP`` into an integer in ``1..8`` (1 = off)."""
+    """Parse ``--loop`` / ``$YSKN_LOOP`` / ``$YASAKANI_LOOP`` into an integer in ``1..8`` (1 = off)."""
     val = raw
     if val is None and env:
-        s = (os.environ.get("YASAKANI_LOOP") or "").strip()
+        s = (get_env("YSKN_LOOP", "YASAKANI_LOOP") or "").strip()
         if s:
             val = s
     if val is None:
@@ -102,10 +103,10 @@ def parse_loop_passes(raw, *, env: bool = True) -> int:
 
 
 def parse_loop_omega(raw, passes: int, *, env: bool = True, arch: str = "qwen35") -> float:
-    """Parse ``--loop-omega`` / ``$YASAKANI_LOOP_OMEGA`` into a validated float."""
+    """Parse ``--loop-omega`` / ``$YSKN_LOOP_OMEGA`` / ``$YASAKANI_LOOP_OMEGA`` into a validated float."""
     val = raw
     if val is None and env:
-        s = (os.environ.get("YASAKANI_LOOP_OMEGA") or "").strip()
+        s = (get_env("YSKN_LOOP_OMEGA", "YASAKANI_LOOP_OMEGA") or "").strip()
         if s:
             val = s
     if val is None:
@@ -131,7 +132,7 @@ def sha256_file(path: Path) -> str:
 
 
 def _cache_root() -> Path:
-    base = (os.environ.get("YASAKANI_CACHE_DIR") or "").strip()
+    base = (get_env("YSKN_CACHE_DIR", "YASAKANI_CACHE_DIR") or "").strip()
     if base:
         return Path(base).expanduser() / "loop_adapters"
     return Path.home() / ".cache" / "yasakani" / "loop_adapters"
@@ -279,9 +280,14 @@ def resolve_qwen4_loop_adapter(
     explicit_raw = explicit
     if explicit_raw is None:
         env_val = (
-            (os.environ.get("YASAKANI_Q4_LOOP_ADAPTER") or "").strip()
-            or (os.environ.get("YASAKANI_LOOP_ADAPTER") or "").strip()
-        )
+            get_env(
+                "YSKN_Q4_LOOP_ADAPTER",
+                "YSKN_LOOP_ADAPTER",
+                "YASAKANI_Q4_LOOP_ADAPTER",
+                "YASAKANI_LOOP_ADAPTER",
+            )
+            or ""
+        ).strip()
         if env_val:
             explicit_raw = env_val
     if explicit_raw is not None and str(explicit_raw).strip():
@@ -388,7 +394,7 @@ def resolve_loop_adapter(
     cache_dir: Optional[Path] = None,
 ) -> Path:
     """Locate a local Looped Qwen3.8-27B adapter checkpoint (offline only; never downloads)."""
-    explicit = adapter_arg or (os.environ.get("YASAKANI_LOOP_ADAPTER") or "").strip() or None
+    explicit = adapter_arg or (get_env("YSKN_LOOP_ADAPTER", "YASAKANI_LOOP_ADAPTER") or "").strip() or None
     if explicit:
         p = Path(explicit).expanduser()
         if not p.is_file():

@@ -119,7 +119,8 @@ inline constexpr float kDefaultRopeTheta = 10000000.0f;
 // Phase-A Vulkan build_info() metadata string (matches python/yasakani/qwen4_native.py expectations).
 inline constexpr const char* kQ4VkBuildInfo =
     "abi=1;arch=qwen4;backend=vulkan;driver=honeykrisp;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=0;"
-    "mrope3d=1;tc_m8=0;commit1g=0;hybrid_lookup=1;dfl_tc_q8=0;spec_sample=1;loop_q4=1;steer=1;cast=1;suppress=1;verify_nll=1";
+    "mrope3d=1;tc_m8=0;commit1g=0;hybrid_lookup=1;dfl_tc_q8=0;spec_sample=1;loop_q4=1;steer=1;cast=1;suppress=1;verify_nll=1;"
+    "prefill_hidden=1;prefill_pointer=1";
 
 // ---- Pure-Host Numeric & LNORD Helpers (Exact Match to src/qwen4/) ------------------------------------------------
 
@@ -472,6 +473,7 @@ struct Q4VkScratch {
   VkBufSlice ple_ctx2{};         // [2] i32
   VkBufSlice mrope_pos3{};       // [3, max_tokens] i32
   VkBufSlice vis_pos_idx{};      // [max_tokens] i32
+  VkBufSlice hidden_out{};       // [max_tokens, 2048] f32
   VkBufSlice suppress_bits{};    // [kSuppressWords] u32
   bool suppress_active = false;
 

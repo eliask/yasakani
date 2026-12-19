@@ -222,6 +222,7 @@ private:
   void run_pass(int M, bool advance, int head_mode, bool topk, bool nll, bool use_graph);
   void head_rows(int row0, int rows, bool advance, bool topk, bool nll);
   void drop_graphs();
+  void release_resources() noexcept;
 
   void load_shead(const char* path);
   void free_shead();

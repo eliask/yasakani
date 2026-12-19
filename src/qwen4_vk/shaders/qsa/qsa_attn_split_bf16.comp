@@ -30,15 +30,7 @@ layout(push_constant) uniform Push {
 shared uvec4 s_kv[8][32];  // 4,096 B
 shared int   s_valid[8];   //    32 B
 
-float dot_u4_q(uvec4 kv, float q0, float q1, float q2, float q3, float q4, float q5, float q6, float q7) {
-  vec2 a0 = unpack_bf16x2(kv.x);
-  vec2 a1 = unpack_bf16x2(kv.y);
-  vec2 a2 = unpack_bf16x2(kv.z);
-  vec2 a3 = unpack_bf16x2(kv.w);
-  float d = fma(a0.x, q0, fma(a0.y, q1, fma(a1.x, q2, fma(a1.y, q3,
-            fma(a2.x, q4, fma(a2.y, q5, fma(a3.x, q6, a3.y * q7)))))));
-  return q4_subgroup_sum(d) * Q4_INV_SQRT256;
-}
+#include "qsa_score.glsl"
 
 void main() {
   uint kvh = gl_WorkGroupID.x;

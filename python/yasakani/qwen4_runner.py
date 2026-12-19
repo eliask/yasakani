@@ -718,8 +718,15 @@ class Qwen4VisionConfig:
         max_request_image_tokens: Optional[int] = None,
         auto_unload: bool = False,
         cache_bytes: int = QWEN4_VISION_CACHE_MAX_BYTES,
+        vk_options: Any = None,
     ):
+        """``vk_options``: ``qwen4_vision_vk.VkMtmdOptions`` for ``--vision-backend vk-mtmd`` (``vision_path`` is then the mmproj
+        GGUF, encoded on a Vulkan device by llama.cpp mtmd); None (default): the engine's own CUDA Vision Tower."""
         self.vision_path = str(Path(os.path.abspath(os.fspath(vision_path))))
+        self.backend = "cuda" if vk_options is None else "vk-mtmd"
+        self._vk_options = vk_options
+        self._vk_encoder: Any = None
+        self._vk_lock = threading.Lock()
         if allow_local_files not in (False, None, True):
             allow_local_files = str(Path(os.path.abspath(os.fspath(allow_local_files))))
         self.allow_local_files: bool | str = allow_local_files or False
@@ -764,9 +771,12 @@ class Qwen4VisionConfig:
                 if hit is not None:
                     self._cache.move_to_end(key)
                     return hit
-        if not engine.vision_loaded:
-            engine.load_vision(self.vision_path)
-        embeds = engine.encode_rgb_u8(img.rgb_u8)
+        if self.backend == "vk-mtmd":
+            embeds = self._vk().encode_rgb_u8(img.rgb_u8)
+        else:
+            if not engine.vision_loaded:
+                engine.load_vision(self.vision_path)
+            embeds = engine.encode_rgb_u8(img.rgb_u8)
         if embeds.shape != (img.n_tokens, VISION_OUT_DIM):
             raise Qwen4Error(
                 f"Vision encoder returned shape {embeds.shape}, expected ({img.n_tokens}, {VISION_OUT_DIM})"
@@ -789,7 +799,26 @@ class Qwen4VisionConfig:
             self._cache.clear()
             self._cache_bytes = 0
 
+    def _vk(self) -> Any:
+        """The Vulkan mtmd encoder of ``--vision-backend vk-mtmd`` (created on the first image; it loads itself on use)."""
+        with self._vk_lock:
+            if self._vk_encoder is None:
+                from .qwen4_vision_vk import VulkanMtmdVisionEncoder
+
+                self._vk_encoder = VulkanMtmdVisionEncoder(
+                    self.vision_path, self._vk_options, max_image_tokens=self.max_image_tokens
+                )
+            return self._vk_encoder
+
+    def unload_external(self) -> None:
+        """Free the Vulkan mtmd encoder of ``vk-mtmd`` if it is loaded (no-op for the CUDA backend)."""
+        with self._vk_lock:
+            enc = self._vk_encoder
+        if enc is not None and enc.is_loaded:
+            enc.unload()
+
     def close(self) -> None:
+        self.unload_external()
         self.clear_cache()
 
 
@@ -1432,6 +1461,7 @@ class Qwen4Runner:
         vision_max_image_tokens: Optional[int] = None,
         vision_max_request_image_tokens: Optional[int] = None,
         vision_auto_unload: bool = False,
+        vision_vk: Any = None,
         model_id: str = "qwen4-35b-a3b",
         loop_passes: Optional[int] = None,
         loop_adapter: Optional[str | os.PathLike[str]] = None,
@@ -1465,6 +1495,7 @@ class Qwen4Runner:
                 ),
                 max_request_image_tokens=vision_max_request_image_tokens,
                 auto_unload=vision_auto_unload,
+                vk_options=vision_vk,
             )
         else:
             self._vision = vision
@@ -1643,7 +1674,9 @@ class Qwen4Runner:
 
     def unload_vision(self) -> None:
         """Explicitly release on-demand Vision Tower GPU VRAM."""
-        if self.engine is not None and self.engine.vision_loaded:
+        if getattr(self._vision, "backend", "cuda") == "vk-mtmd":
+            self._vision.unload_external()
+        elif self.engine is not None and self.engine.vision_loaded:
             self.engine.unload_vision()
         if self._vision is not None and hasattr(self._vision, "clear_cache"):
             self._vision.clear_cache()

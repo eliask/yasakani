@@ -147,6 +147,32 @@ YSKN_Q4_API int32_t         yskn_q4_prefill(yskn_q4_engine* e,
                                             int32_t n_ids,
                                             int32_t* out_next_tok);
 
+/* As `yskn_q4_prefill`, and also writes every token's final hidden state (the FP32 lm_head input,
+   `[n_ids, hidden_size]` row-major) into `out_hidden`, which holds `out_capacity` floats.
+   The resulting position may not exceed 16384 tokens.
+   Check `prefill_hidden=1` in `yskn_q4_build_info` before use. */
+YSKN_Q4_API int32_t         yskn_q4_prefill_hidden(yskn_q4_engine* e,
+                                                   const int32_t* ids,
+                                                   int32_t n_ids,
+                                                   float* out_hidden,
+                                                   int64_t out_capacity,
+                                                   int32_t* out_next_tok);
+
+/* Clef: one prefill from the current position. Check `prefill_pointer=1` in
+   `yskn_q4_build_info` before use. `spans` is [n_spans, 2] in
+   half-open offsets relative to ids: nonempty source, then 1..32 ordered,
+   nonoverlapping four-token query spans. Context <= 16384; source length S
+   times field count F = n_spans - 1 must be <= 32768. `out_floats` is capacity
+   in floats. Writes dense pre-softmax Q.K/16, row-major [160, F, 4, S],
+   with 16 consecutive query heads for each layer 3, 7, ..., 39. */
+YSKN_Q4_API int32_t         yskn_qwen4_prefill_pointer(yskn_q4_engine* engine,
+                                                       const int32_t* ids,
+                                                       int32_t n_tokens,
+                                                       const int32_t* spans,
+                                                       int32_t n_spans,
+                                                       float* out,
+                                                       int32_t out_floats);
+
 /* Advance the engine by 1 token (`tok_id`), optionally launching CUDA Graph (`use_graph != 0`).
    Writes greedy argmax next token to `*out_next_tok` (if non-NULL) and updates logits buffer. */
 YSKN_Q4_API int32_t         yskn_q4_step(yskn_q4_engine* e,
@@ -167,7 +193,9 @@ YSKN_Q4_API int32_t         yskn_q4_step_draft(yskn_q4_engine* e,
                                                int32_t max_out,
                                                yskn_q4_draft_out* out_info);
 
-/* Copy the last-computed FP32 vocabulary logits `[vocab_size]` into caller-owned buffer `out_logits`. */
+/* Copy the current frontier's FP32 vocabulary logits `[vocab_size]` into `out_logits`.
+   On CUDA/HIP, if the current state has no logits (e.g. after reset or rollback), returns
+   `YSKN_Q4_ERR_UNSUPPORTED` and leaves `out_logits` untouched. */
 YSKN_Q4_API int32_t         yskn_q4_get_logits(yskn_q4_engine* e,
                                                float* out_logits,
                                                int32_t vocab_size);
@@ -201,6 +229,7 @@ YSKN_Q4_API int32_t         yskn_q4_info_get(const yskn_q4_engine* e, yskn_q4_in
 YSKN_Q4_API int32_t         yskn_q4_cancel(yskn_q4_engine* e);
 
 /* Optional: roll back QSA KV + recurrent state snapshots to `new_pos <= current_pos`.
+   On CUDA/HIP, moving to an earlier position invalidates logits until a forward pass or a full state restore with logits.
    Returns `YSKN_Q4_ERR_UNSUPPORTED` when snapshot rollback is not available for `new_pos`. */
 YSKN_Q4_API int32_t         yskn_q4_truncate(yskn_q4_engine* e, int32_t new_pos);
 
@@ -213,7 +242,7 @@ YSKN_Q4_API int32_t         yskn_q4_set_sampling(yskn_q4_engine* e,
                                                  uint64_t seed);
 
 /* Optional: save the whole conversation state (recurrent GDN S + conv, PLE context, QSA KV rows [0,pos) + sinks + ring +
-   indexer, drafter rings, last logits, and the host state of the hybrid n-gram lookup: token history, table size, stats,
+   indexer, drafter rings, frontier logits when available, and the host state of the hybrid n-gram lookup: token history, table size, stats,
    guards; with Looped-Qwen4 also the GDN / QSA state of the extra passes and the committed <think> flag) to host memory
    and restore it bit for bit (the conversation cache, --conv-cache-mib).
    The blob is versioned ("YQ4S" v3; v1 / v2 blobs are refused), carries the engine settings (loop passes, core, think-only
@@ -225,7 +254,8 @@ YSKN_Q4_API int32_t         yskn_q4_set_sampling(yskn_q4_engine* e,
    - state_save: writes them into `host` (pinned memory recommended: see yskn_q4_host_pinned); the engine keeps its state.
      Refused while multimodal (3D MRoPE) state is live.
    - state_restore: validates the whole blob BEFORE writing anything: a refused blob (`YSKN_Q4_ERR_FORMAT`) leaves the live
-     state untouched.  A CUDA failure part way resets the engine (position 0) and returns the error.  CUDA graphs stay valid
+     state untouched.  Restores frontier logits and their availability as saved.
+     A CUDA failure part way resets the engine (position 0) and returns the error.  CUDA graphs stay valid
      (the same device addresses are written). */
 YSKN_Q4_API int32_t         yskn_q4_state_version(void);
 YSKN_Q4_API int32_t         yskn_q4_state_bytes(const yskn_q4_engine* e, uint64_t* out_n);

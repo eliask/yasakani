@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+// Dense Clef readout from the same Q and K as split attention, before selection
+// or softmax. Grid: (ceil(source_tokens / 8), 16 heads, taps in this chunk).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+// Bindings 0..9 match qsa_attn_split_rotg4. Only the K branch is used.
+layout(std430, binding = 0)  readonly  buffer InQ     { vec4     q[];         };
+layout(std430, binding = 1)  readonly  buffer InKp    { uint     kp_u32[];    };
+layout(std430, binding = 2)  readonly  buffer InVp    { uint     vp_u32[];    };
+layout(std430, binding = 3)  readonly  buffer InKs    { uint64_t ks_u64[];    };
+layout(std430, binding = 4)  readonly  buffer InVs    { uint64_t vs_u64[];    };
+layout(std430, binding = 5)  readonly  buffer InKsink { uvec4    ksink_u4[];  };
+layout(std430, binding = 6)  readonly  buffer InVsink { uvec4    vsink_u4[];  };
+layout(std430, binding = 7)  readonly  buffer InKring { uvec4    kring_u4[];  };
+layout(std430, binding = 8)  readonly  buffer InVring { uvec4    vring_u4[];  };
+layout(std430, binding = 9)  readonly  buffer InRtag  { int      rtag[];      };
+layout(std430, binding = 10) readonly  buffer InKBf16 { uvec4    k_bf16_u4[]; };
+layout(std430, binding = 11) writeonly buffer Scores  { float    scores[];    };
+
+layout(push_constant) uniform Push {
+  uint max_ctx;
+  uint rotg4_on;
+  uint source_begin;
+  uint source_tokens;
+  uint query_begin;
+  uint head_begin;
+  uint tap_begin;
+  uint taps_per_head;
+} pc;
+
+#define QSA_ROTG4
+#include "qsa_score.glsl"
+
+void main() {
+  uint s = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+  if (s >= pc.source_tokens) return;
+  uint lane = gl_SubgroupInvocationID;
+  uint h = gl_WorkGroupID.y;
+  uint tap = gl_WorkGroupID.z;
+  uint q_base = ((pc.query_begin + tap) * 16u + h) * 64u + 2u * lane;
+  vec4 a = q[q_base];
+  vec4 b = q[q_base + 1u];
+
+  uint kvh = h / 8u;
+  uint kp = pc.source_begin + s;
+  uvec4 k = (pc.rotg4_on != 0u)
+      ? fetch_rotg4_u4(kvh, int(kp), lane, false)
+      : k_bf16_u4[(kvh * pc.max_ctx + kp) * 32u + lane];
+  float score = dot_u4_q(k, a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+  if (lane == 0u) {
+    uint row = (pc.head_begin + h) * pc.taps_per_head + pc.tap_begin + tap;
+    scores[row * pc.source_tokens + s] = score;
+  }
+}

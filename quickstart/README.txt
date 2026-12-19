@@ -1,4 +1,4 @@
-YASAKANI quickstart 0.7.6
+YASAKANI quickstart 0.7.7
 =========================
 
 日本語

@@ -4,6 +4,8 @@
     yskn_q4_free;
     yskn_q4_reset;
     yskn_q4_prefill;
+    yskn_q4_prefill_hidden;
+    yskn_qwen4_prefill_pointer;
     yskn_q4_step;
     yskn_q4_step_draft;
     yskn_q4_get_logits;

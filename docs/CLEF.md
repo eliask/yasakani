@@ -119,3 +119,53 @@ With the released head (SHA-256 `c84e7552d1946746ccaa8ecffcaf481225f2708618fc441
 and identical synthetic FP32 states and lexical rows, a mixed 286-token
 record matched the reference question and option spans. The largest absolute
 logit difference was `1.2e-7`. This comparison isolates the head.
+
+## Native Qwen4 engine
+
+`serve-clef` can also run the backbone on YASAKANI's native Qwen4 engine. It
+needs `yskn_q4_prefill_hidden`, which returns every token's final hidden state.
+Use a current Vulkan (`src/qwen4_vk`) or CUDA (`-DYSKN_WITH_QWEN4=ON`)
+build. Pass `--dll FILE` to select the library. `--device cuda` without
+`--weights` still selects the original Transformers backend. Build the trellis
+kernel as described in `tools/convert/README.md`, convert the release once, then
+pass the converted weights and the PLE sidecar:
+
+```sh
+python -m pip install './python[clef]'
+python tools/convert/qwen4_lnord_convert.py --checkpoint clef-2 --work work --out-dir out \
+    --profiles p1_max32 --hc-dtype q8_32 --ple-mode q4 --cal-windows 32 --cal-len 1024 \
+    --native tools/convert/native/build/bin/libyskn_trellis.so
+yasakani serve-clef --checkpoint clef-2 --weights out/qwen4_p1_max32.yq4 --ple out/qwen4.ple4 --port 8765
+```
+
+`p1_max32` keeps the experts in LNORD K=8 and the dense, hyper-connection,
+embedding and head weights in Q8_32: 17.9 GiB, plus a 9.8 GiB PLE sidecar. The
+original checkpoint is still required. The joint head and the tokenizer come
+from it, and so do the option rows, which are read from the BF16 output
+embedding rather than the quantized copy. The engine keeps a BF16 KV cache
+and generates no tokens. This backend scores text and JSON; requests with
+images are rejected. For literal extraction add the same `--pointer-head`
+file as above. The native library must report `prefill_pointer=1` as well
+as `prefill_hidden=1`. A library without the requested capability is
+rejected at startup.
+
+On a GB10 (DGX Spark), build the trellis kernel with
+`-DYSKN_TRELLIS_CUDA_ARCHS=121`, and set `CU_CTX_SCHED_BLOCKING_SYNC` on the
+CUDA primary context before PyTorch starts, for example with
+`cuDevicePrimaryCtxSetFlags` from a `sitecustomize.py` on `PYTHONPATH`. There,
+CUDA's default spin-wait synchronization intermittently misses GPU completions,
+which slows the conversion severalfold and can stall it for minutes.
+
+Weights converted from revision `0fe0dd34811ce7402715d7f37ea48ae3147394df` by
+the converter in `tools/convert` at `006f290` ran on an Apple M2 Max under
+Asahi Linux (Mesa Honeykrisp Vulkan). The Paris and Berlin records above each
+used 209 input tokens:
+
+| Record | P(city is in France) | Top country | HTTP time |
+| --- | ---: | --- | ---: |
+| Paris | 0.99738 | France (0.99918) | 2.23 s |
+| Berlin | 0.00118 | Germany (0.99815) | 2.02 s |
+
+The largest difference from the BF16 run is 0.0005, in P(city is in France)
+for Paris. A repeat request returned identical scores, and a 1,194-token
+record was scored across several prefill chunks.

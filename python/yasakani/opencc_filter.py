@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Optional
 
 from ._native import YasakaniError
+from .env_config import get_env
 
 OPENCC_PRESETS = frozenset(
     {
@@ -82,11 +83,11 @@ def parse_opencc_config(value: Optional[str]) -> Optional[str]:
 
 
 def resolve_opencc_config(args) -> Optional[str]:
-    """Return active OpenCC config from ``args.opencc`` or ``$YASAKANI_OPENCC``."""
+    """Return active OpenCC config from ``args.opencc`` or ``$YSKN_EXT_OPENCC`` / ``$YSKN_OPENCC`` / ``$YASAKANI_OPENCC``."""
     given = getattr(args, "opencc", None)
     if given is not None:
         return parse_opencc_config(given)
-    env_val = os.environ.get("YASAKANI_OPENCC")
+    env_val = get_env("YSKN_EXT_OPENCC", "YSKN_OPENCC", "YASAKANI_OPENCC")
     if env_val is None:
         return None
     return parse_opencc_config(env_val)

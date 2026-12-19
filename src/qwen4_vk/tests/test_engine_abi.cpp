@@ -211,6 +211,7 @@ void q4_vk_alloc_scratch(yskn_vk::rt::Context& /*ctx*/, Q4VkModelWeights& m, int
   sc.ple_ctx2 = m.host_arena->alloc(256u);
   sc.mrope_pos3 = m.host_arena->alloc(static_cast<size_t>(3 * max_tokens) * sizeof(int32_t));
   sc.vis_pos_idx = m.host_arena->alloc(static_cast<size_t>(max_tokens) * sizeof(int32_t));
+  sc.hidden_out = m.host_arena->alloc(static_cast<size_t>(max_tokens) * kH * sizeof(float));
   sc.suppress_bits = m.host_arena->alloc(static_cast<size_t>(kSuppressWords) * sizeof(uint32_t));
 
   sc.H = m.scratch_arena->alloc(static_cast<size_t>(max_tokens) * kHcDim * sizeof(float));
@@ -788,13 +789,15 @@ void Q4VkLoopEngine::apply_cd_hidden(yskn_vk::rt::CommandBatch&, const VkBufSlic
 
 namespace {
 
-void test_all_36_abi_symbols_and_build_info() {
-  // Compile-time + link-time verification that all 42 `YSKN_Q4_API` symbols exist with exact C99 types.
-  const void* syms[42] = {
+void test_all_abi_symbols_and_build_info() {
+  // Compile-time + link-time verification that every `YSKN_Q4_API` symbol exists with exact C99 types.
+  const void* syms[] = {
       reinterpret_cast<const void*>(&yskn_q4_create),
       reinterpret_cast<const void*>(&yskn_q4_free),
       reinterpret_cast<const void*>(&yskn_q4_reset),
       reinterpret_cast<const void*>(&yskn_q4_prefill),
+      reinterpret_cast<const void*>(&yskn_q4_prefill_hidden),
+      reinterpret_cast<const void*>(&yskn_qwen4_prefill_pointer),
       reinterpret_cast<const void*>(&yskn_q4_step),
       reinterpret_cast<const void*>(&yskn_q4_step_draft),
       reinterpret_cast<const void*>(&yskn_q4_get_logits),
@@ -834,7 +837,7 @@ void test_all_36_abi_symbols_and_build_info() {
       reinterpret_cast<const void*>(&yskn_q4_host_pinned),
       reinterpret_cast<const void*>(&yskn_q4_host_pinned_free),
   };
-  for (int i = 0; i < 42; ++i) CHECK(syms[i] != nullptr);
+  for (const void* sym : syms) CHECK(sym != nullptr);
   CHECK(yskn_q4_state_version() == 3);
 
   const std::string bi = yskn_q4_build_info();
@@ -847,6 +850,8 @@ void test_all_36_abi_symbols_and_build_info() {
   CHECK(bi.find("steer=1") != std::string::npos);
   CHECK(bi.find("cast=1") != std::string::npos);
   CHECK(bi.find("loop_q4=1") != std::string::npos);
+  CHECK(bi.find("prefill_hidden=1") != std::string::npos);
+  CHECK(bi.find("prefill_pointer=1") != std::string::npos);
 
   // NULL handle defaults
   CHECK(yskn_q4_kv_bytes_per_tok(nullptr) == YSKN_Q4_ROTG4_TOTAL_BYTES);
@@ -928,6 +933,18 @@ void test_core_engine_state_suppress_spec_steer_multimodal() {
   // 2. Multi-chunk prefill (> kTmax=64) exercises chunking + GDN chunk32 WY
   std::vector<int32_t> long_prompt(70);
   for (int i = 0; i < 70; ++i) long_prompt[static_cast<size_t>(i)] = (i * 5 + 3) % g_mock.mock_vocab;
+  // Reject malformed requests before any chunk runs. The small mock model
+  // also lacks the ten QSA layers required for an otherwise valid request.
+  const int32_t spans[] = {1, 3, 62, 66, 66, 70};
+  const int32_t overlap[] = {1, 3, 62, 66, 65, 69};
+  float scores[160 * 2 * 4 * 2] = {};
+  CHECK(yskn_qwen4_prefill_pointer(e, long_prompt.data(), 70, spans, 3, scores, 2559) == YSKN_Q4_ERR_INVALID_ARG);
+  CHECK(std::strstr(yskn_q4_last_error(), "buffer too small"));
+  CHECK(yskn_qwen4_prefill_pointer(e, long_prompt.data(), 70, overlap, 3, scores, 2560) == YSKN_Q4_ERR_INVALID_ARG);
+  CHECK(std::strstr(yskn_q4_last_error(), "ordered"));
+  CHECK(yskn_qwen4_prefill_pointer(e, long_prompt.data(), 70, spans, 3, scores, 2560) == YSKN_Q4_ERR_INVALID_ARG);
+  CHECK(std::strstr(yskn_q4_last_error(), "ten full-attention layers"));
+  CHECK(yskn_q4_position(e) == 0);
   int32_t next_tok = -1;
   CHECK(yskn_q4_prefill(e, long_prompt.data(), 70, &next_tok) == YSKN_Q4_OK);
   CHECK(yskn_q4_position(e) == 70);
@@ -969,6 +986,21 @@ void test_core_engine_state_suppress_spec_steer_multimodal() {
   }
   CHECK(yskn_q4_reset(e) == YSKN_Q4_OK);
   CHECK(yskn_q4_position(e) == 0);
+
+  // prefill_hidden: argument checks, then the same next token as prefill and one hidden row per token.
+  int32_t plain_tok = -1;
+  CHECK(yskn_q4_prefill(e, prefix, 5, &plain_tok) == YSKN_Q4_OK);
+  CHECK(yskn_q4_reset(e) == YSKN_Q4_OK);
+  std::vector<float> hidden(static_cast<size_t>(5) * yskn_q4_vk::kH, -1.0f);
+  const int64_t hidden_cap = static_cast<int64_t>(hidden.size());
+  int32_t hidden_tok = -1;
+  CHECK(yskn_q4_prefill_hidden(nullptr, prefix, 5, hidden.data(), hidden_cap, &hidden_tok) == YSKN_Q4_ERR_INVALID_ARG);
+  CHECK(yskn_q4_prefill_hidden(e, prefix, 5, hidden.data(), hidden_cap - 1, &hidden_tok) == YSKN_Q4_ERR_INVALID_ARG);
+  CHECK(yskn_q4_prefill_hidden(e, prefix, 5, hidden.data(), hidden_cap, &hidden_tok) == YSKN_Q4_OK);
+  CHECK(hidden_tok == plain_tok);
+  CHECK(yskn_q4_position(e) == 5);
+  for (int t = 0; t < 5; ++t) CHECK(hidden[static_cast<size_t>(t) * yskn_q4_vk::kH] != -1.0f);
+  CHECK(yskn_q4_reset(e) == YSKN_Q4_OK);
 
   // 4. Token suppression
   int32_t unmasked_tok = -1;
@@ -1180,10 +1212,10 @@ void test_loop_active_and_max_draft_escape_hatch() {
 }  // namespace
 
 int main() {
-  test_all_36_abi_symbols_and_build_info();
+  test_all_abi_symbols_and_build_info();
   test_hybrid_spec_controller();
   test_core_engine_state_suppress_spec_steer_multimodal();
   test_loop_active_and_max_draft_escape_hatch();
-  std::printf("PASS test_engine_abi (all 36 ABI exports, state_snap, kv_prefix_hash, HybridLookup, suppress, spec_sample, steer, loop, mrope3d, cancel)\n");
+  std::printf("PASS test_engine_abi (all ABI exports, state_snap, kv_prefix_hash, HybridLookup, suppress, spec_sample, steer, loop, mrope3d, cancel)\n");
   return 0;
 }

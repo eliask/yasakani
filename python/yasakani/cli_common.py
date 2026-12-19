@@ -23,6 +23,7 @@ from typing import Any, Callable, ContextManager, Dict, FrozenSet, List, Literal
 
 from . import runtime as _runtime
 from ._native import YasakaniError
+from .env_config import ENV_CATALOG, dump_resolved_env, get_env
 
 FamilyId = Literal["qwen35", "gemma4", "inkling2", "inkling2_hf", "qwen4"]
 
@@ -126,6 +127,7 @@ _COMMON_OPT_ROWS: Tuple[Tuple[str, str, Any], ...] = (
     ("--max-tokens", "max_tokens", 32768), ("--temperature", "temperature", None), ("--top-p", "top_p", None),
     ("--top-k", "top_k", None), ("--no-think", "no_think", False), ("--effort", "effort", None),
     ("--hide-thinking", "hide_thinking", False), ("--no-loop-guard", "no_loop_guard", False),
+    ("--dump-config", "dump_config", False),
 )
 
 _DFLASH_DIR_ERRORS = {f: "--dflash-dir is for HF Inkling-2 Mini model folders only" for f in ("qwen35", "gemma4", "inkling2", "qwen4")}
@@ -222,6 +224,24 @@ SUPPORTED_OPTIONS: Dict[str, OptionSpec] = {
     "kv_mode": _opt("--kv-mode", "kv_mode", _F_Q4, _C_Q4, "Qwen4 QSA KV cache representation option only"),
     "dflash2": _opt("--dflash2", "dflash2", _F_Q4, _C_Q4, "Qwen4 DFlash2 sidecar option only"),
     "vision_file": _opt("--vision-file", "vision_file", _F_Q4, _C_Q4, "Qwen4 YQV4 vision sidecar option only"),
+    "vision_backend": _opt(
+        "--vision-backend", "vision_backend", _F_Q4, _C_Q4,
+        "Qwen4 Vulkan/CUDA vision backend option only",
+        env_var="YSKN_Q4_VISION_BACKEND",
+        neutral_values=(None, "", "cuda"),
+    ),
+    "vision_vk_device": _opt(
+        "--vision-vk-device", "vision_vk_device", _F_Q4, _C_Q4,
+        "Qwen4 Vulkan vision device option only",
+        env_var="YSKN_VISION_VK_DEVICE",
+        neutral_values=(None, "", "auto"),
+    ),
+    "vision_vk_llama_dir": _opt(
+        "--vision-vk-llama-dir", "vision_vk_llama_dir", _F_Q4, _C_Q4,
+        "Qwen4 Vulkan llama.cpp folder option only",
+        env_var="YSKN_VISION_VK_LLAMA_DIR",
+        neutral_values=(None, ""),
+    ),
     # Qwen3.8 CPU/mtmd vision options
     "mmproj": _opt("--mmproj", "mmproj", _F_Q35, _C_SERVE, "Qwen3.8 CPU vision projector option only", env_var="YASAKANI_MMPROJ", neutral_values=(None, ""), note_attr="qwen_vision_env_noted", env_ignore_note=_Q35_VIS_NOTE % "YASAKANI_MMPROJ", family_errors={"inkling2": _QWEN_VISION_INK2_MSG}),
     "llama_dir": _opt("--llama-dir", "llama_dir", _F_Q35, _C_SERVE, "Qwen3.8 CPU vision encoder option only", env_var="YASAKANI_LLAMA_DIR", neutral_values=(None, ""), note_attr="qwen_vision_env_noted", env_ignore_note=_Q35_VIS_NOTE % "YASAKANI_LLAMA_DIR", family_errors={"inkling2": _QWEN_VISION_INK2_MSG}),
@@ -322,11 +342,16 @@ def validate_family_options(
         if family_ok and cmd_ok and pair_ok:
             continue
 
-        # Environment-inherited Qwen3.8 vision vars are noted rather than fatal on non-Qwen3.8 families.
-        if spec.env_var and val == os.environ.get(spec.env_var):
-            if spec.env_ignore_note and (not spec.note_attr or _mark_noted(args, spec.note_attr)):
-                say_fn(spec.env_ignore_note.format(label=label))
-            continue
+        # Environment-inherited vision vars are noted rather than fatal on non-matching families.
+        if spec.env_var:
+            spec_env = ENV_CATALOG.get(spec.env_var)
+            env_matches = val == os.environ.get(spec.env_var) or (
+                spec_env is not None and any(val == os.environ.get(alias) for alias in spec_env.legacy)
+            )
+            if env_matches:
+                if spec.env_ignore_note and (not spec.note_attr or _mark_noted(args, spec.note_attr)):
+                    say_fn(spec.env_ignore_note.format(label=label))
+                continue
 
         raise YasakaniError(_format_unsupported_error(spec, family, eff_cmd, family_mismatch=not family_ok))
 
@@ -339,16 +364,99 @@ def validate_family_options(
                 say_fn("note: ignoring YASAKANI_SUPPRESS_TOKENS for %s (unmasked output is required)" % (eff_cmd or "this command"))
 
     if eff_cmd in ("selfcheck", "bench"):
-        occ_env = (os.environ.get("YASAKANI_OPENCC") or "").strip()
+        occ_env = (get_env("YSKN_EXT_OPENCC", "YSKN_OPENCC", "YASAKANI_OPENCC") or "").strip()
         if occ_env and occ_env.lower() not in ("none", "off", "0", "false") and _mark_noted(args, "opencc_env_noted"):
             say_fn("note: ignoring YASAKANI_OPENCC for %s" % eff_cmd)
 
-    if (family != "qwen4" or eff_cmd == "selfcheck") and (os.environ.get("YASAKANI_STEER") or "").strip():
+    if (family != "qwen4" or eff_cmd == "selfcheck") and (get_env("YSKN_STEER", "YASAKANI_STEER") or "").strip():
         if _mark_noted(args, "steer_env_noted"):
             if eff_cmd == "selfcheck":
                 say_fn("note: ignoring YASAKANI_STEER for selfcheck (unsteered output is required)")
             else:
                 say_fn("note: ignoring YASAKANI_STEER (directional steering is for Qwen4-35B-A3B model folders only)")
+
+
+def build_dump_config(
+    args: Any,
+    *,
+    family: Optional[str] = None,
+    model_id: Optional[str] = None,
+    model_dir: Optional[str | Path] = None,
+    server_cfg: Any = None,
+    plan: Any = None,
+    resolved_extra: Optional[Mapping[str, Any]] = None,
+    version: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Build a redacted JSON-serializable configuration snapshot for ``--dump-config``."""
+    from .extensions import default_extension_registry
+    from .qwen4_tokenizer import committed_turns_mode
+
+    if version is None:
+        from . import __version__ as version
+
+    src_env = os.environ if env is None else env
+    raw_dir = model_dir if model_dir is not None else (getattr(args, "model_dir", None) or getattr(args, "model_dir_pos", None))
+    dir_name = Path(str(raw_dir)).name if raw_dir else None
+    api_key_val = getattr(server_cfg, "api_key", None) if server_cfg is not None else getattr(args, "api_key", None)
+    if not api_key_val:
+        api_key_val = get_env("YSKN_API_KEY", "YASAKANI_API_KEY", env=src_env)
+    api_key_configured = bool(api_key_val)
+
+    cfg_map: Dict[str, Any] = {
+        "host": getattr(server_cfg, "host", getattr(args, "host", "127.0.0.1")),
+        "port": getattr(server_cfg, "port", getattr(args, "port", 8765)),
+        "device": getattr(args, "device", 0),
+        "max_ctx": getattr(args, "max_ctx", None),
+        "default_max_tokens": getattr(server_cfg, "default_max_tokens", getattr(args, "default_max_tokens", None)),
+        "max_tokens_cap": getattr(server_cfg, "max_tokens_cap", getattr(args, "max_tokens_cap", None)),
+        "prefix_cache_mb": getattr(server_cfg, "prefix_cache_mb", getattr(args, "prefix_cache_mb", None)),
+        "default_thinking_budget": getattr(server_cfg, "default_thinking_budget", None),
+        "api_key_configured": api_key_configured,
+    }
+    if resolved_extra:
+        for k, v in resolved_extra.items():
+            if "key" in str(k).lower() or "secret" in str(k).lower() or "token" in str(k).lower() and str(k) not in ("default_max_tokens", "max_tokens_cap", "default_thinking_budget"):
+                continue
+            cfg_map[k] = v
+
+    mem_plan: Any = None
+    if plan is not None:
+        summary_fn = getattr(plan, "summary", None)
+        if callable(summary_fn):
+            mem_plan = summary_fn()
+        elif isinstance(plan, Mapping):
+            mem_plan = dict(plan)
+        else:
+            mem_plan = str(plan)
+
+    return {
+        "version": str(version),
+        "command": getattr(args, "cmd", None),
+        "family": family,
+        "model_id": model_id or getattr(server_cfg, "model_id", None) or dir_name,
+        "model_dir": dir_name,
+        "api_key_configured": api_key_configured,
+        "config": cfg_map,
+        "env": dump_resolved_env(src_env),
+        "memory_plan": mem_plan,
+        "extensions": default_extension_registry().names(),
+        "transcript_store": {"mode": committed_turns_mode(src_env)},
+    }
+
+
+def emit_dump_config(payload: Mapping[str, Any], *, env: Optional[Mapping[str, str]] = None) -> None:
+    """Print redacted config JSON to stdout and optionally persist to ``YSKN_DUMP_DIAGNOSTICS_PATH``."""
+    text = json.dumps(payload, indent=2, ensure_ascii=False)
+    print(text)
+    out_path = get_env("YSKN_DUMP_DIAGNOSTICS_PATH", env=env)
+    if out_path:
+        try:
+            dest = Path(out_path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(text + "\n", encoding="utf-8")
+        except OSError as ex:
+            raise YasakaniError(f"cannot write --dump-config output to {out_path}: {ex}") from ex
 
 
 # ---- runtime hooks & lazy cli override resolution ---------------------------------------------------------------------------------

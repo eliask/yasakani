@@ -55,6 +55,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import gpu as gpus
 from ._native import YasakaniError
+from .env_config import get_env, get_env_with_source
 
 MODES = ("auto", "on", "off", "force")
 MODE_ENV = "YASAKANI_WIDE"
@@ -98,9 +99,15 @@ LIVE_FIELDS = ("utilization.gpu", "memory.used", "pstate", "temperature.gpu", "c
 
 # ---- the setting --------------------------------------------------------------------------------------------------------------
 def mode_of(value: Optional[str] = None, environ: Optional[Mapping[str, str]] = None) -> str:
-    """auto | on | off | force: ``value`` (the command line), else ``YASAKANI_WIDE``, else auto."""
+    """auto | on | off | force: ``value`` (the command line), else ``YSKN_WIDE`` / ``YASAKANI_WIDE``, else auto."""
     env = os.environ if environ is None else environ
-    v = value if value not in (None, "") else env.get(MODE_ENV, "")
+    if value not in (None, ""):
+        v = str(value)
+    else:
+        raw, src = get_env_with_source("YSKN_WIDE", MODE_ENV, env=env, default="")
+        v = raw or ""
+        if src == "YSKN_WIDE":
+            v = {"0": "off", "1": "auto", "2": "force"}.get(v.strip(), v)
     v = (v or "auto").strip().lower()
     if v not in MODES:
         raise YasakaniError("%s / --wide must be one of %s, not %r" % (MODE_ENV, ", ".join(MODES), v))
@@ -515,10 +522,11 @@ def times_us(timing: Timing) -> List[int]:
 
 # ---- kept results -------------------------------------------------------------------------------------------------------------
 def cache_dir(environ: Optional[Mapping[str, str]] = None) -> Path:
-    """``YASAKANI_CACHE_DIR``, else ``%LOCALAPPDATA%\\yasakani`` on Windows, ``$XDG_CACHE_HOME/yasakani`` or ``~/.cache/yasakani``."""
+    """``YSKN_CACHE_DIR`` / ``YASAKANI_CACHE_DIR``, else ``%LOCALAPPDATA%\\yasakani`` on Windows, ``$XDG_CACHE_HOME/yasakani`` or ``~/.cache/yasakani``."""
     env = os.environ if environ is None else environ
-    if env.get(CACHE_ENV):
-        return Path(env[CACHE_ENV])
+    explicit = get_env("YSKN_CACHE_DIR", CACHE_ENV, env=env)
+    if explicit:
+        return Path(explicit)
     if sys.platform == "win32" and env.get("LOCALAPPDATA"):
         return Path(env["LOCALAPPDATA"]) / "yasakani"
     if env.get("XDG_CACHE_HOME"):

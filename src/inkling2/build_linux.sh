@@ -15,7 +15,7 @@ OUT=${INK2_OUT:-../../build/inkling2}
 mkdir -p "$OUT/obj"
 rm -f "$OUT"/obj/*.o
 
-HOST_SRCS=(ink2_engine.cpp ink2_selftest.cpp ink2_host_stub_linux.cpp ink2_tree.cpp ink2_dflash2.cpp ink2_accept.cpp ink2_loader.cpp)
+HOST_SRCS=(ink2_engine.cpp ink2_selftest.cpp ink2_host_stub_linux.cpp ink2_tree.cpp ink2_dflash2.cpp ink2_accept.cpp ink2_loader.cpp ink2_v2_adapter.cpp ../v2/v2_capi.cpp)
 
 if [ "${INK2_HIP:-0}" = 1 ]; then
   ROCM_ROOT="${ROCM_PATH:-/opt/rocm}"
@@ -31,11 +31,11 @@ if [ "${INK2_HIP:-0}" = 1 ]; then
     fi
   fi
   COMPAT_HDR="$(pwd)/../hip/compat/cuda_runtime.h"
-  HIP_DEFS=(-D__HIP_PLATFORM_AMD__=1 -DYSKN_HIP=1 -DINK2_WITH_CUDA=1 -DINK2_WITH_VISION=1 -DINK2_WITH_STEER=1)
+  HIP_DEFS=(-D__HIP_PLATFORM_AMD__=1 -DYSKN_HIP=1 -DINK2_WITH_CUDA=1 -DINK2_WITH_VISION=1 -DINK2_WITH_STEER=1 -DYSKN_V2_BUILD -DYSKN_V2_EXTERNAL_ONLY)
   if [[ "$HIP_ARCH" == gfx120* ]]; then
     HIP_DEFS+=(-DYSKN_HIP_RDNA4=1)
   fi
-  HIP_INC=(-I../hip/compat -I. -I.. -I../../third_party -I"$ROCM_ROOT/include")
+  HIP_INC=(-I../hip/compat -I. -I.. -I../../include -I../../third_party -I"$ROCM_ROOT/include")
   HIP_GPU_COMMON=(-x hip "--rocm-path=$ROCM_ROOT" "--offload-arch=$HIP_ARCH" -include "$COMPAT_HDR" -std=c++17 -fPIC -fvisibility=hidden -Wno-unused-result "${HIP_DEFS[@]}" "${HIP_INC[@]}")
 
   "$HIP_CXX" "${HIP_GPU_COMMON[@]}" -O3 -ffp-contract=off -c ink2_cuda.cu         -o "$OUT/obj/ink2_cuda.o"
@@ -46,7 +46,7 @@ if [ "${INK2_HIP:-0}" = 1 ]; then
   "$HIP_CXX" "${HIP_GPU_COMMON[@]}" -O3                   -c ink2_fast.cu         -o "$OUT/obj/ink2_fast.o"
 
   for src in "${HOST_SRCS[@]}"; do
-    base="${src%.cpp}"
+    base="$(basename "${src%.cpp}")"
     "$HIP_CXX" -std=c++17 -O2 -fPIC -fvisibility=hidden -ffp-contract=off -Wno-unused-result \
       -include "$COMPAT_HDR" "${HIP_DEFS[@]}" "${HIP_INC[@]}" -c "$src" -o "$OUT/obj/${base}.o"
   done
@@ -61,7 +61,7 @@ fi
 ARCHS=${INK2_ARCHS:-"-gencode arch=compute_86,code=sm_86
   -gencode arch=compute_89,code=sm_89
   -gencode arch=compute_120,code=[sm_120,compute_120]"}
-CX="-std=c++17 -O2 -fPIC -fvisibility=hidden -ffp-contract=off -I.. -I../../third_party"
+CX="-std=c++17 -O2 -fPIC -fvisibility=hidden -ffp-contract=off -I.. -I../../include -I../../third_party"
 NVX="-std=c++17 -I.. -I../../third_party -Xcompiler -fPIC,-fvisibility=hidden ${NVCC_EXTRA:-}"
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 CUDA_INC="$CUDA_HOME/include"
@@ -83,8 +83,8 @@ fi
 "$NVCC" -c -O3 $ARCHS $NVX                 ink2_fast.cu         -o "$OUT/obj/ink2_fast.o"
 
 for src in "${HOST_SRCS[@]}"; do
-  base="${src%.cpp}"
-  g++ $CX -DINK2_WITH_CUDA -DINK2_WITH_VISION -DINK2_WITH_STEER -I"$CUDA_INC" -c "$src" -o "$OUT/obj/${base}.o"
+  base="$(basename "${src%.cpp}")"
+  g++ $CX -DINK2_WITH_CUDA -DINK2_WITH_VISION -DINK2_WITH_STEER -DYSKN_V2_BUILD -DYSKN_V2_EXTERNAL_ONLY -I"$CUDA_INC" -c "$src" -o "$OUT/obj/${base}.o"
 done
 
 "$NVCC" -shared $ARCHS -cudart static -o "$OUT/libyskn_inkling2.so" "$OUT"/obj/*.o \

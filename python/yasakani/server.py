@@ -50,6 +50,8 @@ from ._native import YasakaniError
 from .api_common import SamplingAndLimits, SingleToolGate, make_tool_call_id, parse_sampling_and_limits
 from .chat import (IMAGE_PART_TYPES, REASONING_EFFORT_ALIASES, ChatParams, ChatRunner, RequestError, Usage, clean_messages,
                    clean_tools, parse_num as _num)
+from .env_config import get_env
+from .extensions import ExtensionContext, ExtensionRegistry, default_extension_registry
 
 MAX_BODY = 64 * 1024 * 1024
 LOOPBACK = ("127.0.0.1", "localhost", "[::1]")
@@ -263,7 +265,7 @@ class ServerConfig:
         self.decisions_only = False
         if default_thinking_budget is None:               # no command-line option yet: the starter of the harness sets the variable
             try:
-                default_thinking_budget = int(os.environ.get("YASAKANI_THINKING_BUDGET") or 0)
+                default_thinking_budget = int(get_env("YSKN_THINKING_BUDGET", "YASAKANI_THINKING_BUDGET") or 0)
             except ValueError:
                 default_thinking_budget = 0
         self.default_thinking_budget = max(0, int(default_thinking_budget))
@@ -286,7 +288,7 @@ class ServerConfig:
 
 
 class ApiState:
-    def __init__(self, cfg: ServerConfig):
+    def __init__(self, cfg: ServerConfig, *, extensions: Optional[ExtensionRegistry] = None):
         self.cfg = cfg
         self.runner: Optional[ChatRunner] = None          # None while the model loads
         self.gen_lock = threading.Lock()
@@ -296,6 +298,7 @@ class ApiState:
         self.metrics = ServerMetrics()
         self.prefix_cache = PrefixCacheIndex(getattr(cfg, "prefix_cache_mb", DEFAULT_PREFIX_CACHE_MB))
         self.response_store = responses.ResponseStore()
+        self.extensions: ExtensionRegistry = extensions if extensions is not None else default_extension_registry()
 
 
 class SingleServer(ThreadingHTTPServer):
@@ -631,6 +634,66 @@ def _runner_max_ctx(runner: object) -> Optional[int]:
     return None
 
 
+def _transcript_store_diagnostics(runner: object) -> Dict[str, object]:
+    """Return redacted transcript-store mode and stats without importing heavy modules."""
+    from .qwen4_tokenizer import committed_turns_mode
+
+    out: Dict[str, object] = {"mode": committed_turns_mode()}
+    if runner is None:
+        return out
+    candidates = (
+        getattr(runner, "committed_turn_cache", None),
+        getattr(getattr(runner, "tok", None), "committed_turn_cache", None),
+        getattr(getattr(getattr(runner, "fmt", None), "tok", None), "committed_turn_cache", None),
+        getattr(getattr(getattr(runner, "dialect", None), "tok", None), "committed_turn_cache", None),
+    )
+    for cache in candidates:
+        stats_fn = getattr(cache, "stats", None) if cache is not None else None
+        if callable(stats_fn):
+            try:
+                stats = stats_fn()
+                if isinstance(stats, dict):
+                    out.update(stats)
+            except Exception:                                # noqa: BLE001
+                pass
+            break
+    return out
+
+
+def diagnostics_json(state: "ApiState") -> dict:
+    """Redacted runtime diagnostics for ``GET /v1/diagnostics`` (no secrets, no local paths)."""
+    runner = state.runner
+    payload: Dict[str, object] = {
+        "version": state.version,
+        "model_id": state.cfg.model_id,
+        "max_ctx": _runner_max_ctx(runner),
+        "decisions_only": bool(state.cfg.decisions_only),
+        "extensions": state.extensions.names(),
+        "prefix_cache": state.prefix_cache.snapshot(),
+        "transcript_store": _transcript_store_diagnostics(runner),
+        "metrics": state.metrics.snapshot(),
+    }
+    conv_info = None
+    if state.sched is not None:
+        try:
+            st = state.sched.status()
+            if isinstance(st, dict) and st.get("conv_cache") is not None:
+                conv_info = dict(st["conv_cache"])
+        except Exception:                                    # noqa: BLE001
+            conv_info = None
+    elif runner is not None:
+        cc = getattr(getattr(runner, "engine", None), "conv_cache", None)
+        status_fn = getattr(cc, "status", None) if cc is not None else None
+        if callable(status_fn):
+            try:
+                conv_info = dict(status_fn())
+            except Exception:                                # noqa: BLE001
+                conv_info = None
+    if conv_info is not None:
+        payload["conv_cache"] = conv_info
+    return payload
+
+
 def model_json(state: "ApiState") -> dict:
     """The entry of /v1/models: the model id, vision capability, and loaded context length."""
     runner = state.runner
@@ -896,6 +959,8 @@ def make_handler(state: ApiState):
             if path == "/metrics":
                 return self._text(200, state.metrics.render_prometheus(state.prefix_cache),
                                   content_type="text/plain; version=0.0.4; charset=utf-8")
+            if path == "/v1/diagnostics":
+                return self._json(200, diagnostics_json(state))
             if path in ("/v1/models", "/v1/models/"):
                 return self._json(200, dict(object="list", data=[model_json(state)]))
             if path == "/v1/models/" + cfg.model_id:
@@ -924,18 +989,14 @@ def make_handler(state: ApiState):
             if self._unauthorized():
                 return
             path = self.path.split("?", 1)[0]
-            if cfg.decisions_only and path != "/v1/systemone" and not (
-                path in ("/v1/clairic", "/v1/extract") and getattr(state.runner, "pointer", None) is not None
-            ):
+            if cfg.decisions_only and not state.extensions.allows_decisions_only(path, state):
                 return self._error(404, "this model serves only /v1/systemone", "not_found", close=not self._drain())
-            if path not in (
+            ext = state.extensions.match(path)
+            if ext is None and path not in (
                 "/v1/chat/completions",
                 "/v1/messages",
                 "/v1/messages/count_tokens",
                 "/v1/responses",
-                "/v1/systemone",
-                "/v1/clairic",
-                "/v1/extract",
             ):
                 return self._error(404, "not found", "not_found", close=not self._drain())
             runner = state.runner
@@ -953,8 +1014,11 @@ def make_handler(state: ApiState):
                 return self._error(err_code, err_msg or "invalid request body", "invalid_request_error", close=True)
             if path == "/v1/messages/count_tokens":
                 return self._handle_count_tokens(runner, raw_body)
-            if path in ("/v1/systemone", "/v1/clairic", "/v1/extract"):
-                return self._handle_systemone_or_clairic(runner, path, raw_body)
+            if ext is not None:
+                ext.handle_post(
+                    ExtensionContext(handler=self, state=state, runner=runner, path=path, raw_body=raw_body, cfg=cfg)
+                )
+                return
             state.metrics.on_request_start()
             errored = True
             try:
@@ -1009,81 +1073,6 @@ def make_handler(state: ApiState):
             except Exception as ex:                              # noqa: BLE001
                 return self._error(500, str(ex)[:500] or type(ex).__name__, "server_error")
             self._json(200, {"input_tokens": tokens})
-
-        def _handle_systemone_or_clairic(self, runner: ChatRunner, path: str, raw_body: bytes) -> None:
-            req_headers = (
-                {systemone.REQUEST_ID_HEADER: systemone.make_request_id()}
-                if path == "/v1/systemone"
-                else None
-            )
-            state.metrics.on_request_start()
-            errored = True
-            try:
-                if state.sched is not None:
-                    self._error(
-                        501,
-                        "System One / Clairic routes require single-stream serving (omit --parallel)",
-                        "not_implemented_error",
-                        err_code="parallel_not_supported",
-                        headers=req_headers,
-                    )
-                    return
-                try:
-                    body = json.loads(raw_body or b"{}")
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    self._json(
-                        422,
-                        {"detail": [systemone.field_error([], "the request body is not valid JSON", "json_invalid")]},
-                        headers=req_headers,
-                    )
-                    return
-                if not isinstance(body, dict):
-                    self._json(
-                        422,
-                        {"detail": [systemone.field_error([], "the request body must be a JSON object", "type_error")]},
-                        headers=req_headers,
-                    )
-                    return
-                try:
-                    with state.gen_lock:
-                        if path == "/v1/systemone":
-                            score = systemone.run_clef if cfg.decisions_only else systemone.run_systemone
-                            result = score(runner, body, model_id=cfg.model_id)
-                        elif cfg.decisions_only:
-                            result = clairic.run_pointer(runner, body, model_id=cfg.model_id)
-                        else:
-                            result = clairic.run_clairic(runner, body, model_id=cfg.model_id)
-                except systemone.SystemOneValidationError as ex:
-                    self._json(422, {"detail": ex.details}, headers=req_headers)
-                    return
-                except systemone.SystemOneAPIError as ex:
-                    self._error(ex.status, ex.message, ex.error_type, err_code=ex.code, headers=req_headers)
-                    return
-                except RequestError as ex:
-                    code = getattr(ex, "status_code", 400)
-                    kind = "not_found_error" if code == 404 else "invalid_request_error"
-                    self._error(code, str(ex), kind, err_code=getattr(ex, "code", None), headers=req_headers)
-                    return
-                except Exception as ex:                              # noqa: BLE001
-                    _rst = getattr(getattr(runner, "engine", None), "reset", None)
-                    if callable(_rst):
-                        try:
-                            _rst()
-                        except Exception:
-                            pass
-                    self._error(500, str(ex)[:500] or type(ex).__name__, "server_error", headers=req_headers)
-                    return
-                usage = result.get("usage") or {}
-                state.metrics.record_usage(
-                    Usage(
-                        prompt_tokens=int(usage.get("input_tokens") or 0),
-                        completion_tokens=int(usage.get("output_tokens") or 0),
-                    )
-                )
-                self._json(200, result, headers=req_headers)
-                errored = False
-            finally:
-                state.metrics.on_request_end(errored=errored)
 
         def _chat(self, runner: ChatRunner, body: dict, params: ChatParams, resp_ctx=None, anthropic_opts=None) -> bool:
             if state.sched is not None:

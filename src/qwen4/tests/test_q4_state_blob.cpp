@@ -78,6 +78,40 @@ static bool refused(const std::vector<uint8_t>& b, const Q4StateConfig& c, uint6
 }
 
 int main() {
+  // Forward passes publish a row for the committed position. Restored logits
+  // are already materialized, even if a different lazy row was active before restore.
+  {
+    Q4FrontierLogits logits;
+    CHECK(!logits.valid_at(0));
+    logits.publish(12);
+    CHECK(logits.valid_at(12) && logits.slot() == -1);
+    CHECK(!logits.valid_at(11) && !logits.valid_at(13));
+    logits.publish(15, 2);
+    CHECK(logits.valid_at(15) && logits.slot() == 2);
+    logits.mark_materialized();
+    CHECK(logits.valid_at(15) && logits.slot() == -1);
+    logits.publish(17, 1);
+    logits.invalidate();
+    CHECK(!logits.valid_at(17) && !logits.valid_at(0) && logits.slot() == -1);
+    logits.publish(12);
+    CHECK(logits.valid_at(12) && logits.slot() == -1);
+  }
+  {
+    Q4StateConfig c{};
+    c.V = 8;
+    c.max_ctx = 4;
+    std::vector<uint8_t> blob(q4_state_blob_bytes(c, 2), 0);
+    const uint32_t crc = q4_crc32c(0, blob.data() + sizeof(Q4StateHeader), blob.size() - sizeof(Q4StateHeader));
+    for (bool valid : {false, true}) {
+      const auto saved = q4_state_make_header(c, 42, 2, 0, 0, 1, 2, crc, valid);
+      std::memcpy(blob.data(), &saved, sizeof saved);
+      Q4StateHeader restored{};
+      CHECK(q4_state_check(blob.data(), blob.size(), c, 42, &restored, nullptr));
+      CHECK(restored.pos == 2 && restored.logits_unavailable == !valid);
+    }
+    blob[offsetof(Q4StateHeader, logits_unavailable)] ^= 1;
+    CHECK(refused(blob, c, 42, "damaged logits validity"));
+  }
   // ---- CRC32C (Castagnoli): check value of the catalogue, empty input, chaining, and the two code paths agree ----
   CHECK(q4_crc32c(0, "123456789", 9) == 0xE3069283u);
   CHECK(q4_crc32c(0, "", 0) == 0u);
@@ -105,7 +139,7 @@ int main() {
     CHECK(h.total_bytes == b.size() && h.header_bytes == sizeof(Q4StateHeader));
     CHECK(h.version == 3 && kQ4StateVersion == 3);
     CHECK(h.loop_passes == 1 && h.loop_core_start == 0 && h.loop_core_end == 0 && h.loop_think_only == 0 &&
-          h.loop_omega_bits == 0 && h.reserved2 == 0);
+          h.loop_omega_bits == 0 && h.logits_unavailable == 0);
     CHECK(h.host_bytes == 744 + 4 * 1024);
     CHECK(b.size() == q4_state_blob_bytes(cfg_p2(), 1024));
     // the host section is the last host_bytes of the blob, after the device payload
@@ -173,7 +207,7 @@ int main() {
     CHECK(refused(patch([](Q4StateHeader& h) { h.draft_kv_pos = 5000; }), c, 42, "drafter ahead of the target"));
     CHECK(refused(patch([](Q4StateHeader& h) { h.draft_kv_pos = -1; }), c, 42, "drafter position < 0"));
     CHECK(refused(patch([](Q4StateHeader& h) { h.ple_ctx2_1 = 248320; }), c, 42, "PLE context token out of the vocabulary"));
-    CHECK(refused(patch([](Q4StateHeader& h) { h.reserved2 = 1; }), c, 42, "reserved field"));
+    CHECK(refused(patch([](Q4StateHeader& h) { h.logits_unavailable = 2; }), c, 42, "invalid logits validity"));
     CHECK(refused(patch([](Q4StateHeader& h) { h.steer_hash = 1ULL << 32; }), c, 42, "unexpected steer_hash when unsteered"));
     // v2: a v1 blob (no host section) is refused by its version, before anything else is read
     {
@@ -256,7 +290,6 @@ int main() {
       CHECK(!refused(b25, o, 42, "omega 0.25 into omega 0.25"));
       CHECK(refused(b25, c, 42, "omega 0.25 into omega 0"));
     }
-    CHECK(refused(patch([](Q4StateHeader& h) { h.reserved2 = 1; }), c, 42, "reserved2"));
     // a T=1 engine never takes a loop blob, nor the other way round
     CHECK(refused(good, cfg_loop(1), 42, "loop blob into a T=1 engine"));
     CHECK(refused(make_blob(cfg_loop(1), 42, 4099), c, 42, "T=1 blob into a loop engine"));
@@ -316,10 +349,10 @@ int main() {
   // ---- Lightweight 4-slot non-KV recurrent checkpoint ring (`q4_ckpt_device_bytes` & `q4_select_checkpoint_slot`) ----
   {
     const Q4StateConfig c = cfg_p2(/*rotg4=*/true, /*draft=*/true);
-    // Exact compact non-KV device bytes: 88,476,760 B (84.38 MiB), independent of conversation length!
-    CHECK(q4_ckpt_device_bytes(c) == 88476760ULL);
-    CHECK(q4_ckpt_device_bytes(c) == by_hand(c, 0));
-    CHECK(q4_ckpt_device_bytes(cfg_loop(2)) == by_hand(cfg_loop(2), 0));
+    CHECK(q4_ckpt_device_bytes(c) == 87483480ULL);
+    CHECK(q4_ckpt_device_bytes(c) == by_hand(c, 0) - uint64_t(c.V) * sizeof(float));
+    const Q4StateConfig loop = cfg_loop(2);
+    CHECK(q4_ckpt_device_bytes(loop) == by_hand(loop, 0) - uint64_t(loop.V) * sizeof(float));
 
     // Simulate 3 prompt-boundary ring slots (1000, 2400, 4800) + 1 rolling pre-commit slot (5056)
     Q4CheckpointSlotMeta slots[kQ4CkptTotalSlots];

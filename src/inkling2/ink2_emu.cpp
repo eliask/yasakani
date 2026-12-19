@@ -17,8 +17,10 @@
 #include <string.h>
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "ink2_kargs.h"
@@ -72,10 +74,28 @@ typedef void (*Thunk)(EmuT&, const void*);
 
 struct EmuPool {
   void* main_fiber = nullptr;
+  bool converted_thread = false;
   std::vector<EmuT*> thr;
   std::vector<unsigned char> shmem;
   Thunk thunk = nullptr;
   const void* args = nullptr;
+
+  ~EmuPool() noexcept {
+    for (EmuT* t : thr) {
+      if (t) {
+        if (t->fiber) {
+          DeleteFiber(t->fiber);
+          t->fiber = nullptr;
+        }
+        delete t;
+      }
+    }
+    thr.clear();
+    if (converted_thread && IsThreadAFiber()) {
+      ConvertFiberToThread();
+      converted_thread = false;
+    }
+  }
 };
 
 std::mutex g_err_mutex;
@@ -121,13 +141,19 @@ VOID CALLBACK fiber_proc(PVOID p) {
 }
 
 EmuPool* get_pool() {
-  static thread_local EmuPool* pool = nullptr;
+  static thread_local std::unique_ptr<EmuPool> pool;
   if (!pool) {
-    pool = new EmuPool();
-    pool->main_fiber = IsThreadAFiber() ? GetCurrentFiber() : ConvertThreadToFiberEx(nullptr, FIBER_FLAG_FLOAT_SWITCH);
+    pool = std::make_unique<EmuPool>();
+    if (IsThreadAFiber()) {
+      pool->main_fiber = GetCurrentFiber();
+      pool->converted_thread = false;
+    } else {
+      pool->main_fiber = ConvertThreadToFiberEx(nullptr, FIBER_FLAG_FLOAT_SWITCH);
+      pool->converted_thread = (pool->main_fiber != nullptr);
+    }
     pool->shmem.resize(48 * 1024);
   }
-  return pool;
+  return pool.get();
 }
 
 void run_block(EmuPool* pool, Thunk thunk, const void* args, int bid, int nthr, const char* kname) {
@@ -298,6 +324,8 @@ void emu_run(Thunk thunk, const void* args, int grid, int block, const char* kna
 
 struct HostBackend : Backend {
   std::atomic<size_t> used{0};
+  std::mutex alloc_mu;
+  std::unordered_map<void*, size_t> alloc_sizes;
   std::string err_copy;
   const char* name() override { return "host"; }
   void* alloc(size_t bytes) override {
@@ -309,10 +337,28 @@ struct HostBackend : Backend {
       return nullptr;
     }
     memset(p, 0, n + 256);
+    {
+      std::lock_guard<std::mutex> lock(alloc_mu);
+      alloc_sizes[p] = n;
+    }
     used += n;
     return p;
   }
-  void release(void* p) override { _aligned_free(p); }
+  void release(void* p) override {
+    if (!p) return;
+    size_t sz = 0;
+    {
+      std::lock_guard<std::mutex> lock(alloc_mu);
+      const auto it = alloc_sizes.find(p);
+      if (it != alloc_sizes.end()) {
+        sz = it->second;
+        alloc_sizes.erase(it);
+      }
+    }
+    size_t cur = used.load();
+    while (cur >= sz && !used.compare_exchange_weak(cur, cur - sz)) {}
+    _aligned_free(p);
+  }
   void upload(void* dst, const void* src, size_t bytes) override { memcpy(dst, src, bytes); }
   void download(void* dst, const void* src, size_t bytes) override { memcpy(dst, src, bytes); }
   void zero(void* dst, size_t bytes) override { memset(dst, 0, bytes); }

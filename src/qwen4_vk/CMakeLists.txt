@@ -89,6 +89,10 @@ function(q4_vk_compile_shader src out_var)
   q4_vk_shader_rel("${src}" rel)
   set(spv "${CMAKE_BINARY_DIR}/spv/${rel}.spv")
   get_filename_component(spv_dir "${spv}" DIRECTORY)
+  set(score_dep "")
+  if(rel MATCHES "^shaders/qsa/qsa_(attn_split_.*|pointer)\\.comp$")
+    set(score_dep "${Q4_VK_ROOT}/shaders/qsa/qsa_score.glsl")
+  endif()
   add_custom_command(
     OUTPUT "${spv}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${spv_dir}"
@@ -96,7 +100,7 @@ function(q4_vk_compile_shader src out_var)
             ${YSKN_VK_GLSLC_OPT} ${YSKN_WERROR_GLSLC} "${src}" -o "${spv}"
     COMMAND ${YSKN_PYTHON} "${Q4_VK_ROOT}/runtime/check_spirv.py"
             --max-smem 32768 --max-push 128 "${spv}"
-    DEPENDS "${src}"
+    DEPENDS "${src}" ${score_dep}
             "${Q4_VK_ROOT}/runtime/check_spirv.py"
             "${Q4_VK_ROOT}/shaders/vk_common.glsl"
             "${Q4_VK_ROOT}/shaders/trig.glsl"

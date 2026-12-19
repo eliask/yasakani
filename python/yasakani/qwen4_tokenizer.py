@@ -30,14 +30,16 @@ import hashlib
 import json
 import os
 import re
-from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import threading
-from typing import Any, ClassVar, Dict, List, Literal, Optional, Protocol, Tuple, TypeAlias, runtime_checkable
+from typing import Any, ClassVar, Dict, List, Literal, Mapping, Optional, Protocol, Tuple, TypeAlias, runtime_checkable
 
 import numpy as np
+
+from .env_config import get_env
+from .transcript_store import DEFAULT_MAX_BYTES, DEFAULT_MAX_NODES, TranscriptStore
 
 __all__ = [
     "IGNORE_INDEX",
@@ -75,6 +77,11 @@ __all__ = [
     "EOS_IDS",
     "QWEN4_EFFORT_ALIASES",
     "EncodeSegment",
+    "COMMITTED_TURNS_ENV",
+    "COMMITTED_TURNS_CANON_ENV",
+    "COMMITTED_TURNS_MODE_ENV",
+    "committed_turns_mode",
+    "committed_turns_enabled",
     "CommittedAssistantTurn",
     "Qwen4CommittedTurnCache",
     "make_committed_turn_key",
@@ -299,40 +306,70 @@ def make_committed_turn_key(
 
 
 COMMITTED_TURNS_ENV = "YASAKANI_Q4_COMMITTED_TURNS"
+COMMITTED_TURNS_CANON_ENV = "YSKN_Q4_COMMITTED_TURNS"
+COMMITTED_TURNS_MODE_ENV = "YSKN_COMMITTED_TURNS_MODE"
+_COMMITTED_TRUE = ("dag", "1", "on", "true", "yes")
+_COMMITTED_FALSE = ("0", "off", "none", "false", "no")
+
+
+def committed_turns_mode(env: Optional[Mapping[str, str]] = None) -> str:
+    """Return canonical transcript-store mode (``"dag"`` or ``"off"``; default ``"off"``).
+
+    Precedence:
+      1. ``YSKN_COMMITTED_TURNS_MODE`` (``dag|1|on|true|yes`` -> ``"dag"``, ``0|off|none|false|no`` -> ``"off"``)
+      2. ``YSKN_Q4_COMMITTED_TURNS``
+      3. legacy ``YASAKANI_Q4_COMMITTED_TURNS``
+    """
+    mode_raw = get_env(COMMITTED_TURNS_MODE_ENV, env=env)
+    if mode_raw is not None:
+        low = mode_raw.strip().lower()
+        if low in _COMMITTED_TRUE:
+            return "dag"
+        if low in _COMMITTED_FALSE:
+            return "off"
+    toggle_raw = get_env(COMMITTED_TURNS_CANON_ENV, COMMITTED_TURNS_ENV, env=env)
+    if toggle_raw is not None and toggle_raw.strip().lower() in _COMMITTED_TRUE:
+        return "dag"
+    return "off"
 
 
 def committed_turns_enabled() -> bool:
-    """Whether historical assistant turns are rendered from the committed-token side-table (opt-in, off by default).
+    """Whether historical assistant turns are rendered from the committed-token DAG store (opt-in, off by default).
 
-    The original table was keyed only by content and tool calls: repeated visible turns could share one entry. When enabled,
-    parent-token binding distinguishes those turns, but the 16-entry LRU still evicts old turns. An evicted turn falls back to
-    the template even if its generated tokens remain in the live state, so a later prompt may diverge far from its end and
-    require a full read. Off, every turn uses the template (as in 0.7.2) and a difference in the last generated turn is left to
-    the exact native rollback. ``YASAKANI_Q4_COMMITTED_TURNS=1`` turns the table back on."""
-    return (os.environ.get(COMMITTED_TURNS_ENV) or "").strip().lower() in ("1", "on", "true", "yes")
+    Off by default so every turn uses the template as in 0.7.2. Enable with
+    ``YSKN_COMMITTED_TURNS_MODE=dag``, ``YSKN_Q4_COMMITTED_TURNS=1``, or legacy
+    ``YASAKANI_Q4_COMMITTED_TURNS=1``."""
+    return committed_turns_mode() != "off"
 
 
 class Qwen4CommittedTurnCache:
-    """Thread-safe 16-entry LRU side-table of recently generated Qwen4 assistant turns.
+    """Thread-safe Content-Addressed DAG cache of recently generated Qwen4 assistant turns.
 
-    Reuses generated tokens for best-effort continuation keyed by parent tokens
-    and normalized visible content and tool calls. Conflicts disable reuse until
-    eviction or clearing, after which a newer generation can match an older
-    transcript. Exact replay requires the original generated tokens.
+    Wraps :class:`yasakani.transcript_store.TranscriptStore` with ancestor-protected
+    leaf-first eviction, byte and node limits, and collision tombstones.
     """
 
-    def __init__(self, maxsize: int = 16):
+    def __init__(self, maxsize: int = DEFAULT_MAX_NODES, max_bytes: int = DEFAULT_MAX_BYTES):
         self.maxsize = max(1, int(maxsize))
-        self._lock = threading.RLock()
-        self._entries: OrderedDict[_CommittedTurnKey, Optional[CommittedAssistantTurn]] = OrderedDict()
+        self.max_bytes = max(1, int(max_bytes))
+        self.store = TranscriptStore(max_nodes=self.maxsize, max_bytes=self.max_bytes)
 
     def __len__(self) -> int:
-        with self._lock:
-            return len(self._entries)
+        return len(self.store)
 
     def clear(self) -> None:
-        with self._lock:
-            self._entries.clear()
+        self.store.clear()
+
+    def stats(self) -> Dict[str, int]:
+        return self.store.stats()
+
+    def link_parent(self, key: Optional[_CommittedTurnKey], parent_key: Optional[_CommittedTurnKey]) -> bool:
+        if key is None or parent_key is None:
+            return False
+        return self.store.link_parent(key, parent_key)
+
+    def touch_chain(self, leaf_key: Optional[_CommittedTurnKey]) -> None:
+        self.store.touch_chain(leaf_key)
 
     def record(
         self,
@@ -343,6 +380,7 @@ class Qwen4CommittedTurnCache:
         ids_with_think: Sequence[int],
         ids_without_think: Sequence[int],
         raw_reasoning_text: str = "",
+        parent_key: Optional[_CommittedTurnKey] = None,
     ) -> bool:
         parent_digest = hashlib.sha256(np.asarray(parent_ids, dtype="<i4").tobytes()).digest()
         key = make_committed_turn_key(content, tool_calls, parent_digest=parent_digest)
@@ -357,23 +395,21 @@ class Qwen4CommittedTurnCache:
             ids_without_think=wo_tup,
             raw_reasoning_text=str(raw_reasoning_text or ""),
         )
-        with self._lock:
-            # Keep conflicting records ineligible until the key is evicted or cleared.
-            self._entries[key] = entry if self._entries.get(key, entry) == entry else None
-            self._entries.move_to_end(key)
-            while len(self._entries) > self.maxsize:
-                self._entries.popitem(last=False)
+        self.store.put(key, entry, parent_digest=parent_digest, parent_key=parent_key)
         return True
 
-    def lookup(self, content: Any, tool_calls: Any, *, parent_digest: bytes) -> Optional[CommittedAssistantTurn]:
+    def lookup(
+        self,
+        content: Any,
+        tool_calls: Any,
+        *,
+        parent_digest: bytes,
+        link_parent_key: Optional[_CommittedTurnKey] = None,
+    ) -> Optional[CommittedAssistantTurn]:
         key = make_committed_turn_key(content, tool_calls, parent_digest=parent_digest)
         if key is None:
             return None
-        with self._lock:
-            entry = self._entries.get(key)
-            if entry is not None:
-                self._entries.move_to_end(key)
-            return entry
+        return self.store.get(key, link_parent_key=link_parent_key)
 
 
 def _matches_live_prefix(live: Sequence[int], offset: int, cand: Tuple[int, ...]) -> bool:
@@ -535,6 +571,7 @@ class Qwen4ChatEncoder:
         parent_hash = hashlib.sha256()
         hashed_segments = parent_len = 0
         matching_live = live_fed_ids
+        prev_node_key: Optional[_CommittedTurnKey] = None
         asst_seen = 0
 
         for i, m in enumerate(msgs):
@@ -562,8 +599,12 @@ class Qwen4ChatEncoder:
                         ):
                             matching_live = None
                         hashed_segments, parent_len = len(segs), end
+                        p_digest = parent_hash.digest()
                         entry = turn_cache.lookup(
-                            m.get("content"), m.get("tool_calls"), parent_digest=parent_hash.digest()
+                            m.get("content"),
+                            m.get("tool_calls"),
+                            parent_digest=p_digest,
+                            link_parent_key=prev_node_key,
                         )
                         # Clients may echo dropped reasoning as an empty string.
                         # Both forms allow reuse; preserve_thinking controls stripping.
@@ -571,6 +612,11 @@ class Qwen4ChatEncoder:
                         if entry is not None and (
                             not orig_r_strip or orig_r_strip == entry.raw_reasoning_text.strip()
                         ):
+                            cur_key = make_committed_turn_key(
+                                m.get("content"), m.get("tool_calls"), parent_digest=p_digest
+                            )
+                            if cur_key is not None:
+                                prev_node_key = cur_key
                             keeps_think = eff_preserve or i > last_user
                             chosen_ids = entry.ids_with_think if keeps_think else entry.ids_without_think
                             if (
@@ -597,6 +643,8 @@ class Qwen4ChatEncoder:
                     f"unsupported message role: {role!r}, expected {self.SUPPORTED_ROLES}"
                 )
 
+        if turn_cache is not None and prev_node_key is not None and hasattr(turn_cache, "touch_chain"):
+            turn_cache.touch_chain(prev_node_key)
         if add_generation_prompt:
             self._sp(segs, f"{IM_START}assistant\n", "gen", trainable=False)
             self._sp(segs, THINK_O, "gen", trainable=False)
@@ -1023,7 +1071,9 @@ class Qwen4Tokenizer:
         self.all_special_ids_set: set[int] = set(self.special_tokens.values())
         self._single_token_texts: list[str] | None = None
         self.opencc: Any = None
-        self.committed_turn_cache = Qwen4CommittedTurnCache(maxsize=16)
+        self.committed_turn_cache = Qwen4CommittedTurnCache(
+            maxsize=DEFAULT_MAX_NODES, max_bytes=DEFAULT_MAX_BYTES
+        )
 
     @classmethod
     def from_dir(cls, folder: str | os.PathLike[str]) -> "Qwen4Tokenizer":
